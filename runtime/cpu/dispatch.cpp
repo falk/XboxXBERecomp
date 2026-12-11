@@ -20,6 +20,7 @@
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
+#include "xdk/hle.h"
 
 #ifdef _WIN32
 #include <intrin.h>
@@ -38,6 +39,7 @@
 #pragma comment(linker, "/EXPORT:cos=ucrtbase.cos")
 #pragma comment(linker, "/EXPORT:tan=ucrtbase.tan")
 #pragma comment(linker, "/EXPORT:atan2=ucrtbase.atan2")
+#pragma comment(linker, "/EXPORT:remainder=ucrtbase.remainder")
 #pragma comment(linker, "/EXPORT:fmod=ucrtbase.fmod")
 #pragma comment(linker, "/EXPORT:sqrt=ucrtbase.sqrt")
 #pragma comment(linker, "/EXPORT:sqrtf=ucrtbase.sqrtf")
@@ -92,6 +94,11 @@ bool Load(const std::filesystem::path& dll) {
     auto* hi = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "X86CodeEnd"));
     auto* entry = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "X86EntryPoint"));
     if (!g_mappings || !g_continuations || !lo || !hi || !entry) return false;
+#ifdef IMAGE_NAMED
+    auto* symbols = reinterpret_cast<const X86Symbol*>(GetProcAddress(m, "X86Symbols"));
+    if (!symbols) return false;
+    hle::ResolveSymbols(symbols);
+#endif
     g_lo = *lo;
     g_hi = *hi;
     g_entry = *entry;

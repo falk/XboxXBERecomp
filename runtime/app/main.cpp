@@ -224,10 +224,7 @@ void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
-    // a few under the refresh rate, so a variable refresh display stays in its range and vsync never waits a whole
-    // refresh
-    constexpr uint32_t kRefreshMargin = 3;
-    if (cap == kFpsCapRefresh) cap = RefreshRate() > kRefreshMargin ? RefreshRate() - kRefreshMargin : 0;
+    if (cap == kFpsCapRefresh) cap = RefreshRate();
     auto now = clock::now();
     if (!cap) {
         next = now;
@@ -241,6 +238,19 @@ void Pace() {
 }
 
 }  // namespace app
+
+namespace {
+
+// relaunched: the previous instance's window (kernel::Relaunch), so this one opens on the same monitor
+RECT StartRect() {
+    RECT r{0, 0, 1280, 720};
+    RECT from{};
+    const wchar_t* p = std::wcsstr(GetCommandLineW(), L" --window ");
+    if (p && swscanf(p + 10, L"%ld,%ld,%ld,%ld", &from.left, &from.top, &from.right, &from.bottom) == 4) r = from;
+    return r;
+}
+
+}  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetUnhandledExceptionFilter(app::WriteCrashDump);
@@ -271,8 +281,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = app::kGame.name;
     RegisterClassExW(&wc);
-    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, 0, 0, 1280, 720,
-                                  nullptr, nullptr, inst, nullptr);
+    RECT start = StartRect();
+    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, start.left, start.top,
+                                  start.right - start.left, start.bottom - start.top, nullptr, nullptr, inst, nullptr);
     // behind a splash the window stays hidden until the game's first frame; handed over, it is set up hidden
     if (handover) {
         app::ApplyNow();

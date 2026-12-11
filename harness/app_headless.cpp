@@ -9,6 +9,8 @@
 
 namespace app {
 
+Renderer DefaultRenderer() { return Renderer::D3D12; }
+
 Settings& Get() {
     static Settings s;
     return s;
@@ -47,6 +49,7 @@ std::recursive_mutex& UiLock() {
     return m;
 }
 
+#ifndef __SWITCH__
 // XBE_PACE=1: presents at 60 Hz, for menus whose idle timers count frames; else as fast as the game runs
 void Pace() {
     static const bool pace = [] {
@@ -60,4 +63,5 @@ void Pace() {
     std::this_thread::sleep_until(next);
 }
 
+#endif
 }  // namespace app
