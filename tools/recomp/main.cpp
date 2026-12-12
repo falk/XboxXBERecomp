@@ -99,6 +99,13 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             return false;
         }
         fs::path layout = xdk_dir / std::to_string(*v) / "layout.toml";
+        // Some titles from the same XDK build have different CDevice layouts.
+        if (auto title = t["xbe"]["title"].value<int64_t>()) {
+            char name[16];
+            std::snprintf(name, sizeof(name), "%08X.toml", uint32_t(*title));
+            auto specific = layout.parent_path() / name;
+            if (fs::exists(specific)) layout = specific;
+        }
         if (!fs::exists(layout)) {
             std::fprintf(stderr, "%s: [xbe] xdk = %lld: %s does not exist\n", path.string().c_str(), (long long)*v,
                          layout.string().c_str());
@@ -309,6 +316,25 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
                 return bad("icall_target");
             if (!cfg.icall_targets.emplace(uint32_t(*at), uint32_t(*target)).second)
                 return bad("icall_target (duplicate callsite)");
+        }
+    if (auto node = t["xbe"]["setjmp"]) {
+        auto add = [&](auto& value) {
+            auto va = value.template value<int64_t>();
+            return va && *va > 0 && *va <= UINT32_MAX && cfg.setjmp_entries.insert(uint32_t(*va)).second;
+        };
+        if (auto entries = node.as_array()) {
+            for (auto& item : *entries)
+                if (!add(item)) return bad("setjmp");
+        } else if (!add(node)) return bad("setjmp");
+    }
+    if (t["inline"] && !t["inline"].is_array()) return bad("inline");
+    if (auto a = t["inline"].as_array())
+        for (auto& e : *a) {
+            auto h = e.as_table();
+            auto at = Num(h, "at");
+            auto code = h ? (*h)["code"].value<std::string>() : std::nullopt;
+            if (!at || !code) return bad("inline");
+            cfg.inlines.emplace(uint32_t(*at), *code);
         }
     if (auto a = t["hook"].as_array())
         for (auto& e : *a) {

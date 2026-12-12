@@ -25,6 +25,8 @@ struct Hook {
 struct Config {
     std::string xbe_path;
     uint32_t title = 0, entry = 0;  // the image xbe_symbols wrote the config for, 0 = unchecked
+    std::set<uint32_t> setjmp_entries;
+    std::multimap<uint32_t, std::string> inlines;  // read-only prefetch statements
     std::set<uint32_t> trace;       // functions whose calls and results are logged
     std::string out_dir;
     std::string library;  // the game code DLL, named in the generated exports.def
@@ -105,6 +107,7 @@ public:
     std::set<uint32_t> functions;
     std::unordered_map<uint32_t, JumpTable> jump_tables;  // keyed by jmp address
     std::unordered_map<uint32_t, Insn> insns_;
+    std::set<uint32_t> setjmp_calls;
     std::set<uint32_t> continuations;  // where C++ catch blocks resume, reached by the CRT's jmp eax
 
     // body of a function: instruction addresses reachable without entering other entries
@@ -117,6 +120,7 @@ private:
     bool PlausibleEntry(uint32_t va) const;
     void Adopt(const std::vector<uint32_t>& calls, bool trusted);
     void GapFill();
+    void SetjmpContinuations();
     void EhContinuations();
     void MakeFunction(uint32_t va);
     bool ReadTable(uint32_t jmp_va, const ZydisDecodedOperand& mem, JumpTable& jt);

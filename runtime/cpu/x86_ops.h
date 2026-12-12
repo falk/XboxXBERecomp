@@ -85,6 +85,24 @@ extern "C" __attribute__((used)) inline int _fltused = 0;
         X86_MEM32(x86_esp) = _v;   \
     } while (0)
 
+template <class... Offsets>
+inline void x86_prefetch(const uint8_t* base, uint32_t object, Offsets... offsets) {
+    (__builtin_prefetch(base + uint32_t(object + uint32_t(offsets))), ...);
+}
+// node: {next, ..., item at `item`}; the next node's item, and the node after it
+template <class... Offsets>
+inline void x86_prefetch_list(const uint8_t* base, uint32_t node, uint32_t item, Offsets... offsets) {
+    const uint32_t next = X86_MEM32(node);
+    if (!next) return;
+    x86_prefetch(base, X86_MEM32(next + item), offsets...);
+    __builtin_prefetch(base + X86_MEM32(next));
+}
+// the object a slot of a pointer array holds, slot below end
+template <class... Offsets>
+inline void x86_prefetch_slot(const uint8_t* base, uint32_t slot, uint32_t end, Offsets... offsets) {
+    if (slot < end) x86_prefetch(base, X86_MEM32(slot), offsets...);
+}
+
 #define X86_SAVE_FLAGS() (ctx.cf = cf, ctx.zf = zf, ctx.sf = sf, ctx.of = of, ctx.pf = pf)
 #define X86_LOAD_FLAGS() uint32_t cf = ctx.cf, zf = ctx.zf, sf = ctx.sf, of = ctx.of, pf = ctx.pf
 #define X86_BARRIER() __asm__ volatile("" ::: "memory")
@@ -186,6 +204,7 @@ inline void x86_icall_site_profile(X86Context& ctx, uint8_t* base, uint32_t targ
 struct X86Resume {
     uint32_t target, esp;
 };
+X86_HOST_API void x86_resume_in(X86Context& ctx, uint8_t* base, X86Resume r, uint32_t frame);
 X86_HOST_API void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r);
 X86_HOST_API void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal);
 [[noreturn]] X86_HOST_API void x86_trap(X86Context& ctx, uint32_t va, const char* what);

@@ -497,6 +497,7 @@ bool Engine::Build(uint32_t entry, FuncInfo& fi, const std::set<uint32_t>& nativ
     for (auto& [va, i] : index) {
         Rec& r = fi.recs[i];
         r.va = va;
+        if (an_.setjmp_calls.count(va) || an_.cfg.inlines.count(va)) return fix("continuation or inline statement");
         if (an_.cfg.hooks.count(va)) return fix("hook");
         const Insn* info = an_.InsnAt(va);
         ZydisDecodedInstruction in;

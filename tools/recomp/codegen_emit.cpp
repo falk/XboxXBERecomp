@@ -369,6 +369,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             pending_.valid = false;
         }
         if (!an_.cfg.hooks.empty()) EmitHooks(va, false);
+        for (auto [it, end] = an_.cfg.inlines.equal_range(va); it != end; ++it) Line("\t" + it->second);
         const Insn* info = an_.InsnAt(va);
         ZydisDecodedInstruction in;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
@@ -406,7 +407,9 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     // a function that registers an SEH frame (mov fs:[0], ...) may be where a C++ catch resumes: the CRT's jump to
     // the continuation throws X86Resume, caught by the innermost such frame whose stack holds the resume esp
     bool seh = false;
+    bool resumable = false;
     for (uint32_t va : body) {
+        if (an_.setjmp_calls.count(va)) seh = resumable = true;
         ZydisDecodedInstruction in;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (an_.Decode(va, in, ops) && in.mnemonic == ZYDIS_MNEMONIC_MOV && ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
@@ -473,7 +476,9 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if (!entry_first) out += F("\tgoto loc_%08X;\n", entry);
     if (labels_.count(entry) && entry_first) out += F("loc_%08X:;\n", entry);
     out += body_;
-    if (seh) out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume(ctx, base, r);\n\t}\n";
+    if (resumable)
+        out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume_in(ctx, base, r, x86_frame);\n\t}\n";
+    else if (seh) out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume(ctx, base, r);\n\t}\n";
     if (abi) out += " return {" + abi->List("ctx.") + "};\n";
     out += "}\n";
     if (abi) out += abi->Wrapper();
@@ -582,6 +587,12 @@ bool CodeGen::CheckIcallTargets() const {
 bool CodeGen::Run() {
     std::vector<uint32_t> funcs(an_.functions.begin(), an_.functions.end());
     std::sort(funcs.begin(), funcs.end());
+    for (auto& [va, code] : an_.cfg.inlines)
+        if (!an_.InsnAt(va)) {
+            std::fprintf(stderr, "[[inline]] at %08X: not an instruction\n", va);
+            return false;
+        }
+
     if (!CheckIcallTargets()) return false;
     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
     if (an_.cfg.call_summaries || an_.cfg.flag_liveness) {
