@@ -9,6 +9,36 @@ This tool was originally created for porting [Tom Clancy's Splinter Cell: Double
 > [!NOTE]
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
 
+## Switch recompiler branch
+
+This branch builds the host generator independently of the desktop runtime.
+On Linux, use CMake 3.25 or newer, a C++20 compiler, Python 3 and GNU binutils.
+
+```sh
+cmake -S tools/recomp -B build/recomp -DCMAKE_BUILD_TYPE=Release
+cmake --build build/recomp --parallel
+ctest --test-dir build/recomp --output-on-failure
+build/recomp/xbe_recomp path/to/config/game.toml --xdk "$PWD/xdk"
+```
+
+Keep optimization choices and profile data in each port. In the game's
+`[xbe]` table, `disp_fold` folds displacement addressing, `icall_cache`
+caches indirect targets, `call_summaries` limits register synchronization,
+`flag_liveness` avoids unnecessary flag loads and `rep_inline` uses local
+registers for string operations. For summaries, list all native replacement
+source directories in `native_sources` relative to the game root.
+Supply `hot_functions` to group profiled code into separate partitions.
+[Register passing](tools/recomp/LIVE_GPRS.md) is a separate experiment
+that requires a baseline link and a verified list of weak aliases.
+
+Chaos Theory and BLACK can use the Switch runtime from this branch.
+Crimson Skies uses this generator with its port-specific runtime. Its
+configuration uses `setjmp` for repeated continuations and trusted
+`[[inline]]` statements for read-only prefetch hints. These statements
+become C++ source, so only build configurations from trusted sources.
+When available, `xdk/<build>/<eight-digit uppercase title ID>.toml`
+selects the layout for that title. Other images use `layout.toml`.
+
 ## Installation
 
 - Put this repository in your game repository as `sdk/`. This can be a copy or a submodule.
