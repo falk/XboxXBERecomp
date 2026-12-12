@@ -22,7 +22,10 @@ struct LiveSignature {
         return s;
     }
 
-    std::string Declaration() const {
+    std::string Declaration(bool local = false) const {
+        if (local)
+            return "static inline __attribute__((always_inline)) Ret_" + name +
+                   " local_" + name + "(X86Context& __restrict ctx, uint8_t* base, " + List("uint32_t in_") + ")";
         return "extern \"C\" __attribute__((noinline,visibility(\"hidden\"))) Ret_" + name +
                " live_" + name + "(X86Context& __restrict ctx, uint8_t* base, " + List("uint32_t in_") + ")";
     }
@@ -43,7 +46,7 @@ struct LiveSignature {
 
     // Consume each side of the original synchronization independently. A caller
     // without a local for a register still gets its update in the context.
-    std::string Call(std::string save, std::string load) const {
+    std::string Call(std::string save, std::string load, bool local) const {
         std::string args, commit;
         for (auto& r : regs) {
             std::string store = "ctx." + r + " = x86_" + r + "; ";
@@ -61,7 +64,7 @@ struct LiveSignature {
             else
                 commit += "ctx." + r + " = result." + r + "; ";
         }
-        return "{ " + save + "auto result = live_" + name + "(ctx, base" + args + "); " + commit + " " + load + "}";
+        return "{ " + save + "auto result = " + (local ? "local_" : "live_") + name + "(ctx, base" + args + "); " + commit + " " + load + "}";
     }
 };
 
@@ -69,5 +72,9 @@ struct LivePlan {
     std::map<uint32_t, LiveSignature> entries;
     std::set<uint32_t> called;
     bool collecting = false;
+    const std::map<uint32_t, std::set<uint32_t>>* edges = nullptr;
+    std::set<uint32_t> local_targets;
+    bool emitting_local = false;
+    size_t inline_sites = 0;
     size_t sites = 0;
 };

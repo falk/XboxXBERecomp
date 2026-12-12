@@ -120,6 +120,27 @@ live_stack = {str(stack).lower()}""")
             assert ("esp" not in leaf) == stack
             assert "esp" in nested
             assert ("ebx" in nested) == extended
+    # Select both nested edges. The local copy of the middle function
+    # must call the regular leaf, limiting expansion to one level.
+    edges = root / "edges"
+    edges.write_text("0001100E 00011006\n00011006 00011000\n")
+    for stack in ("true", "false"):
+        name = "inline_" + stack
+        binary = build(root, name, f"""live_gprs = "aliases"
+live_inline_edges = "edges"
+live_extended = true
+live_stack = {stack}""")
+        subprocess.run([*check, base, "--verify", binary], check=True)
+        assert subprocess.check_output([binary]) == subprocess.check_output([base])
+        src = "".join(f.read_text() for f in (root / name).glob("x86_recomp.hot.*.cpp"))
+        assert src.count("auto result = local_sub_") == 2
+        assert "auto result = live_sub_00011000(ctx, base, x86_" in src
+        assert b" local_sub_" not in subprocess.check_output(["nm", binary])
+    for bad in ("", "00011000", "00011006 00011006", "00011006 XXXXXXXX",
+                "00011006 00011000\n00011006 00011000"):
+        edges.write_text(bad)
+        result = subprocess.run([args.tool, root / "inline_true.toml"], capture_output=True)
+        assert result.returncode and b"live_inline_edges" in result.stderr
     # Change just the six-byte leaf. Exercise a nonzero immediate, a partial
     # SP write, an implicit push/pop and two paths with different RET sizes.
     image = root / "fixture.xbe"
@@ -144,4 +165,4 @@ live_stack = {str(stack).lower()}""")
         manifest.write_text(bad)
         result = subprocess.run([args.tool, root / "true11.toml"], capture_output=True)
         assert result.returncode and b"live_gprs" in result.stderr
-print("live_gprs passed 2048 full-state comparisons")
+print("live_gprs passed 2560 full-state comparisons")

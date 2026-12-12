@@ -83,3 +83,39 @@ accesses. Other loads and stores include guest memory, context fields
 and unrelated accesses. Execution frequency, cache behavior and elapsed
 time require separate measurement. Use matched scenes and alternate the
 order of hardware runs before changing any port defaults.
+
+## Inlining frequent direct calls
+
+For a measured caller and callee pair, the optional `live_inline_edges`
+file requests inlining at every eligible direct call between them.
+Use it with the same hot list and verified weak bindings as the control.
+
+```toml
+[xbe]
+hot_functions = "hot.txt"
+live_gprs = "weak.txt"
+live_inline_edges = "edges.txt"
+```
+
+Each line contains the caller entry and callee entry in guest virtual
+addresses, each eight hexadecimal digits, separated by one space.
+Use a nonempty file without duplicates, self calls or comments.
+
+```text
+0001100E 00011006
+00011006 00011000
+```
+
+Only calls already using the private ABI can change. Unmatched pairs
+have no effect. Check the reported site count against the intended
+profile. The emitter retains the guest return address store, the public
+wrapper and the out-of-line private entry. Each caller partition gets
+one local definition per selected target. Calls inside those definitions
+use the usual out-of-line entries, bounding expansion even for cycles.
+Each copy gets its own indirect cache slots. Rebuild sample profiles
+after changing the edge file because generated line numbers move.
+
+Compare final code size and stack accesses as well as call counts.
+Inlining a nonleaf removes one call boundary while duplicating the
+callee's own calls, and may increase register pressure in the caller.
+Run the binding check and nested-call test above for each SDK change.

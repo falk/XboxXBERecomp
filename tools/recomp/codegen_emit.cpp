@@ -3,6 +3,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <cstring>
@@ -326,18 +327,28 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
                         if (calls) ++*calls;
                     }
                     const LiveSignature* target = nullptr;
+                    uint32_t target_va = 0;
                     if (plan && !tail && s.compare(i, 4, "sub_") == 0 && gpr[4]) {
                         // Only direct CALLs with a pushed guest return address.
                         size_t line = s.rfind('\n', i) + 1;
                         if (std::string_view(s).substr(line, i - line).find("X86_PUSHL(0x") != std::string_view::npos) {
                             uint32_t va = uint32_t(std::stoul(s.substr(i + 4, 8), nullptr, 16));
                             if (plan->collecting) plan->called.insert(va);
-                            else if (plan->entries.count(va)) target = &plan->entries.at(va);
+                            else if (plan->entries.count(va)) {
+                                target = &plan->entries.at(va);
+                                target_va = va;
+                            }
                         }
                     }
                     if (target) {
-                        o += target->Call(cs ? sv : save, cs ? ld : load);
-                        ++plan->sites;
+                        bool local = !plan->emitting_local && plan->edges && plan->edges->count(entry) &&
+                                     plan->edges->at(entry).count(target_va);
+                        if (local) {
+                            plan->local_targets.insert(target_va);
+                            ++plan->inline_sites;
+                        }
+                        o += target->Call(cs ? sv : save, cs ? ld : load, local);
+                        if (!plan->emitting_local) ++plan->sites;
                     } else
                         o += "{ " + (cs ? sv : save) + s.substr(i, e - i) + " " + (cs ? ld : load) + "}";
                 }
@@ -453,7 +464,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     bool uses_fcmp = body_.find(" fa = a; fb = b;") != std::string::npos;
     std::string out;
     const LiveSignature* abi = live_ && live_->entries.count(entry) ? &live_->entries.at(entry) : nullptr;
-    out += abi ? abi->Declaration() + " {\n" : F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());
+    out += abi ? abi->Declaration(live_->emitting_local) + " {\n" : F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());
     if (seh) out += "\tconst uint32_t x86_frame = ctx.esp;\n\ttry {\n";
     // with flag liveness only the flags the function may read before writing come from ctx (summary.cpp)
     const Summary* fs_ = sums_on_ && an_.cfg.flag_liveness ? sums_.Find(entry) : nullptr;
@@ -525,6 +536,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     else if (seh) out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume(ctx, base, r);\n\t}\n";
     if (abi) out += " return {" + abi->List("ctx.", true) + "};\n";
     out += "}\n";
+    if (abi && live_->emitting_local) return out;
     if (abi) out += abi->Wrapper();
     if (an_.cfg.trace.count(entry))
         out += F("X86_TRACED_FUNC(%s, __imp__%s, 0x%XU)\n\n", FuncName(entry).c_str(), FuncName(entry).c_str(), entry);
@@ -744,8 +756,12 @@ bool CodeGen::Run() {
             std::fprintf(stderr, "live_gprs found no eligible hot calls\n");
             return false;
         }
+        if (!an_.cfg.live_inline_edges.empty()) plan.edges = &an_.cfg.live_inline_edges;
         live_ = &plan;
     }
+    // Exclude cloned bodies from guest instruction and summary statistics.
+    std::optional<CodeGen> copies;
+    if (plan.edges) copies.emplace(*this);
     std::set<std::string> hot_files;
     for (size_t hi = 0; hi < hot.size();) {
         std::string text;
@@ -757,10 +773,24 @@ bool CodeGen::Run() {
         }
         std::string name = F("x86_recomp.hot.%zu.cpp", hot_files.size());
         hot_files.insert(name);
+        // One private copy per target in this partition. Nested calls use
+        // regular entries even for cycles. Allocate fresh indirect cache
+        // slots before sizing the partition's cache array.
+        if (!plan.local_targets.empty()) {
+            plan.emitting_local = true;
+            std::string locals;
+            copies->icache_n_ = icache_n_;
+            for (auto va : plan.local_targets) locals += copies->EmitFunction(va);
+            icache_n_ = copies->icache_n_;
+            plan.emitting_local = false;
+            plan.local_targets.clear();
+            text.insert(0, locals);
+        }
         auto source = partition(text);
         if (live_) source.insert(source.find('\n') + 1, declarations);
         WriteIfChanged(out_ / name, source);
     }
+    if (plan.edges) std::fprintf(stderr, "live_inline_edges: %zu direct sites\n", plan.inline_sites);
     if (live_) std::fprintf(stderr, "live_gprs: %zu entries, %zu direct calls\n", plan.entries.size(), plan.sites);
     live_ = nullptr;
     for (auto& e : fs::directory_iterator(out_)) {  // left from an earlier run with more hot functions

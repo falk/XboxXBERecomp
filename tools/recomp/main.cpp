@@ -179,6 +179,32 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         }
         cfg.live_gprs = std::move(aliases);
     }
+    if (auto node = t["xbe"]["live_inline_edges"]) {
+        auto file = node.value<std::string>();
+        if (!file || cfg.live_gprs.empty()) {
+            std::fprintf(stderr, "live_inline_edges requires a filename and live_gprs\n");
+            return false;
+        }
+        std::ifstream input(dir / *file);
+        for (std::string line; std::getline(input, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto address = [&](size_t offset, uint32_t& va) {
+                auto p = line.data() + offset;
+                auto result = std::from_chars(p, p + 8, va, 16);
+                return result.ec == std::errc{} && result.ptr == p + 8;
+            };
+            uint32_t caller, target;
+            if (line.size() != 17 || line[8] != ' ' || !address(0, caller) || !address(9, target) ||
+                caller == target || !cfg.live_inline_edges[caller].insert(target).second) {
+                std::fprintf(stderr, "live_inline_edges expects unique CALLER TARGET hex pairs (8 digits each)\n");
+                return false;
+            }
+        }
+        if (!input.eof() || cfg.live_inline_edges.empty()) {
+            std::fprintf(stderr, "live_inline_edges requires a readable nonempty file\n");
+            return false;
+        }
+    }
     if (auto node = t["xbe"]["inline_leaf"]) {
         auto value = node.value<bool>();
         if (!value) {
