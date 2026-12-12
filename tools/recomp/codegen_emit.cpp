@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <cstring>
 #include <functional>
 
@@ -135,7 +136,8 @@ static std::string FoldDisp(const std::string& body) {
 // they were on some path) and reloads those and the ones it may change; a tail call leaves out the registers its
 // target always sets without reading.
 static std::string PromoteRegs(const std::string& body, const std::set<std::string>& hooks, std::string& prologue,
-                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls, bool keep_gprs) {
+                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls, bool keep_gprs,
+                               LivePlan* plan = nullptr, uint32_t entry = 0) {
     bool xmm[8] = {}, mm[8] = {}, gpr[8] = {};
     bool any = false;
     for (size_t p = body.find("x86_xmm"); p != std::string::npos; p = body.find("x86_xmm", p + 1))
@@ -203,6 +205,15 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
             if (!tail && (esp || (lm & p.bit))) ld += p.load;
         }
     };
+    const LiveSignature* abi = nullptr;
+    std::string finish = save + "return;";
+    if (plan && plan->entries.count(entry)) {
+        abi = &plan->entries.at(entry);
+        std::string stores;
+        for (auto& p : pieces)
+            if (!(p.bit & 0x17u)) stores += p.save;  // exclude ESP, EAX, ECX, EDX
+        finish = stores + "return {" + abi->List("x86_") + "};";
+    }
     // registers to locals
     std::string s;
     s.reserve(body_fz.size() + body_fz.size() / 4);
@@ -256,7 +267,7 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
             if (s.compare(i, 11, esp) != 0 || (i > 0 && IdentChar(s[i - 1]))) continue;
             size_t e = StatementEnd(s, i);
             if (e != std::string::npos && s.compare(e, 8, " return;") == 0) {
-                o += "{ " + s.substr(i, e - i) + " " + save + "return; }";
+                o += "{ " + s.substr(i, e - i) + " " + finish + " }";
                 i = e + 8;
                 is_hook = true;  // consumed
                 break;
@@ -275,13 +286,27 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
                 } else {
                     const Summary* cs = nullptr;
                     if (sum && s.compare(i, 4, "sub_") == 0) cs = sum(uint32_t(std::stoul(s.substr(i + 4, 8), nullptr, 16)));
+                    std::string sv, ld;
+                    bool tail = s.compare(e, 8, " return;") == 0;
                     if (cs) {
-                        std::string sv, ld;
-                        call_sync(*cs, s.compare(e, 8, " return;") == 0, sv, ld);
-                        o += "{ " + sv + s.substr(i, e - i) + " " + ld + "}";
+                        call_sync(*cs, tail, sv, ld);
                         if (calls) ++*calls;
+                    }
+                    const LiveSignature* target = nullptr;
+                    if (plan && !tail && s.compare(i, 4, "sub_") == 0 && gpr[4]) {
+                        // Only direct CALLs with a pushed guest return address.
+                        size_t line = s.rfind('\n', i) + 1;
+                        if (std::string_view(s).substr(line, i - line).find("X86_PUSHL(0x") != std::string_view::npos) {
+                            uint32_t va = uint32_t(std::stoul(s.substr(i + 4, 8), nullptr, 16));
+                            if (plan->collecting) plan->called.insert(va);
+                            else if (plan->entries.count(va)) target = &plan->entries.at(va);
+                        }
+                    }
+                    if (target) {
+                        o += target->Call(cs ? sv : save, cs ? ld : load);
+                        ++plan->sites;
                     } else
-                        o += "{ " + save + s.substr(i, e - i) + " " + load + "}";
+                        o += "{ " + (cs ? sv : save) + s.substr(i, e - i) + " " + (cs ? ld : load) + "}";
                 }
                 i = e;
                 continue;
@@ -391,7 +416,8 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     }
     bool uses_fcmp = body_.find(" fa = a; fb = b;") != std::string::npos;
     std::string out;
-    out += F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());
+    const LiveSignature* abi = live_ && live_->entries.count(entry) ? &live_->entries.at(entry) : nullptr;
+    out += abi ? abi->Declaration() + " {\n" : F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());
     if (seh) out += "\tconst uint32_t x86_frame = ctx.esp;\n\ttry {\n";
     // with flag liveness only the flags the function may read before writing come from ctx (summary.cpp)
     const Summary* fs_ = sums_on_ && an_.cfg.flag_liveness ? sums_.Find(entry) : nullptr;
@@ -412,7 +438,33 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if (sums_on_ && an_.cfg.call_summaries) sum = [this](uint32_t t) { return CallSummary(t); };
     size_t calls = 0;
     const bool keep_gprs = an_.cfg.call_keep_gprs || an_.cfg.call_keep_gpr_functions.count(entry);
-    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs);
+    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs, live_, entry);
+    if (live_ && live_->collecting && !seh && !an_.continuations.count(entry) && an_.cfg.live_gprs.count(entry) &&
+        !an_.cfg.trace.count(entry) && !an_.cfg.summary_exceptions.count(entry) && body_.find("hook") == std::string::npos) {
+        // Every exit must be a normal guest RET. Exclude tail transfers,
+        // resumable frames and functions with injected hooks.
+        bool ordinary = false;
+        for (size_t pos = body_.find("return;"); pos != std::string::npos; pos = body_.find("return;", pos + 7)) {
+            size_t start = body_.rfind('\n', pos) + 1;
+            start = body_.find_first_not_of(" \t", start);
+            ordinary = body_.compare(start, sizeof("{ x86_esp += ") - 1, "{ x86_esp += ") == 0;
+            if (!ordinary) break;
+        }
+        for (auto& [va, hook] : an_.cfg.hooks)
+            if (body_set_.count(va)) ordinary = false;
+        if (ordinary) {
+            LiveSignature sig{FuncName(entry), {}};
+            for (auto r : {"esp", "eax", "ecx", "edx"})
+                if (prologue.find(F("uint32_t x86_%s = ctx.%s;", r, r)) != std::string::npos) sig.regs.emplace_back(r);
+            if (!sig.regs.empty() && sig.regs.front() == "esp") live_->entries.emplace(entry, std::move(sig));
+        }
+    }
+    if (abi) {
+        for (auto& r : abi->regs) {
+            std::string init = "uint32_t x86_" + r + " = ctx." + r + ";";
+            prologue.replace(prologue.find(init), init.size(), "uint32_t x86_" + r + " = in_" + r + ";");
+        }
+    }
     sync_calls_ += calls;
     out += prologue;
     if (x87_static_) out += X87Prologue();
@@ -422,7 +474,9 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if (labels_.count(entry) && entry_first) out += F("loc_%08X:;\n", entry);
     out += body_;
     if (seh) out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume(ctx, base, r);\n\t}\n";
+    if (abi) out += " return {" + abi->List("ctx.") + "};\n";
     out += "}\n";
+    if (abi) out += abi->Wrapper();
     if (an_.cfg.trace.count(entry))
         out += F("X86_TRACED_FUNC(%s, __imp__%s, 0x%XU)\n\n", FuncName(entry).c_str(), FuncName(entry).c_str(), entry);
     else  // weak, so a host function of the same name replaces it
@@ -617,6 +671,26 @@ bool CodeGen::Run() {
         WriteIfChanged(out_ / F("x86_recomp.%u.cpp", p), partition(text));
     }
     // the hot functions in partitions of the same size, x86_recomp.hot.N.cpp (their objects link next to each other)
+    LivePlan plan;
+    std::string declarations;
+    if (!an_.cfg.live_gprs.empty()) {
+        // A separate emitter keeps instruction counts and cache slots stable.
+        CodeGen probe(*this);
+        LivePlan candidates;
+        candidates.collecting = true;
+        probe.live_ = &candidates;
+        for (auto va : hot) probe.EmitFunction(va);
+        for (auto& [va, sig] : candidates.entries)
+            if (candidates.called.count(va)) {
+                declarations += sig.Header();
+                plan.entries.emplace(va, std::move(sig));
+            }
+        if (plan.entries.empty()) {
+            std::fprintf(stderr, "live_gprs found no eligible hot calls\n");
+            return false;
+        }
+        live_ = &plan;
+    }
     std::set<std::string> hot_files;
     for (size_t hi = 0; hi < hot.size();) {
         std::string text;
@@ -628,8 +702,12 @@ bool CodeGen::Run() {
         }
         std::string name = F("x86_recomp.hot.%zu.cpp", hot_files.size());
         hot_files.insert(name);
-        WriteIfChanged(out_ / name, partition(text));
+        auto source = partition(text);
+        if (live_) source.insert(source.find('\n') + 1, declarations);
+        WriteIfChanged(out_ / name, source);
     }
+    if (live_) std::fprintf(stderr, "live_gprs: %zu entries, %zu direct calls\n", plan.entries.size(), plan.sites);
+    live_ = nullptr;
     for (auto& e : fs::directory_iterator(out_)) {  // left from an earlier run with more hot functions
         std::string n = e.path().filename().string();
         if (n.rfind("x86_recomp.hot.", 0) == 0 && !hot_files.count(n)) fs::remove(e.path());
@@ -660,17 +738,21 @@ bool CodeGen::Run() {
         map += F("\nX86_FUNC(__imp__%s) { x86_trap(ctx, 0x%Xu, \"not in this image\"); }\n", FuncName(f).c_str(), f);
         map += F("X86_WEAK_ALIAS(%s, __imp__%s)\n", FuncName(f).c_str(), FuncName(f).c_str());
     }
-    if (sums_on_ && an_.cfg.call_summaries) {
+    if ((sums_on_ && an_.cfg.call_summaries) || !plan.entries.empty()) {
         // a host function of the name of a summarised function would break the callers that trust its summary: the
         // recompiler only knows those named in native_sources, so the image checks at startup that each summarised
         // name is still bound to its body
         map += "\n// summarised functions: their name must be their recompiled body (no host override, see native_sources)\n";
         std::string decl, table;
-        for (auto& [va, s] : sums_.All())
-            if (!s.fixed) {
-                decl += F("X86_EXTERN_FUNC(__imp__%s);\n", FuncName(va).c_str());
-                table += F("\t{%s, __imp__%s, 0x%Xu},\n", FuncName(va).c_str(), FuncName(va).c_str(), va);
-            }
+        std::set<uint32_t> guarded;
+        if (an_.cfg.call_summaries)
+            for (auto& [va, s] : sums_.All())
+                if (!s.fixed) guarded.insert(va);
+        for (auto& [va, sig] : plan.entries) guarded.insert(va);
+        for (auto va : guarded) {
+            decl += F("X86_EXTERN_FUNC(__imp__%s);\n", FuncName(va).c_str());
+            table += F("\t{%s, __imp__%s, 0x%Xu},\n", FuncName(va).c_str(), FuncName(va).c_str(), va);
+        }
         map += decl;
         map += "static const struct {\n\tX86Func* name;\n\tX86Func* body;\n\tuint32_t va;\n} x86_summarised[] = {\n" + table + "};\n";
         // the name goes through an empty asm: clang takes two declared functions for distinct and folds the compare

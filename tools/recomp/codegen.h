@@ -6,6 +6,7 @@
 
 #include "analysis.h"
 #include "summary.h"
+#include "live_gprs.h"
 
 class CodeGen {
 public:
@@ -52,6 +53,7 @@ private:
 
     const Analysis& an_;
     std::filesystem::path out_;
+    LivePlan* live_ = nullptr;  // only during hot partition emission
     std::string body_;
     uint32_t entry_ = 0;
     std::set<uint32_t> body_set_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -148,6 +149,27 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         }
     }
     if (auto v = t["xbe"]["call_summaries"].value<bool>()) cfg.call_summaries = *v;
+    if (auto node = t["xbe"]["live_gprs"]) {
+        auto file = node.value<std::string>();
+        std::ifstream input;
+        if (file) input.open(dir / *file);
+        std::set<uint32_t> aliases;
+        for (std::string line; std::getline(input, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            uint32_t va = 0;
+            auto end = line.data() + line.size();
+            auto parsed = std::from_chars(line.data(), end, va, 16);
+            if (line.size() != 8 || parsed.ec != std::errc{} || parsed.ptr != end || !aliases.insert(va).second) {
+                std::fprintf(stderr, "live_gprs expects one unique eight-digit hex address per line\n");
+                return false;
+            }
+        }
+        if (!input.eof() || aliases.empty()) {
+            std::fprintf(stderr, "live_gprs requires a readable nonempty weak-alias manifest\n");
+            return false;
+        }
+        cfg.live_gprs = std::move(aliases);
+    }
     if (auto node = t["xbe"]["inline_leaf"]) {
         auto value = node.value<bool>();
         if (!value) {
