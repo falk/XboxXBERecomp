@@ -174,6 +174,7 @@ struct Thread : Object {
     std::deque<std::array<uint32_t, 4>> apcs;  // routine, arg1, arg2, arg3
     std::condition_variable resume_cv;
     Waiter* alertable_wait = nullptr;  // the alertable wait the thread is blocked in, under the dispatcher lock
+    uint32_t start_routine = 0, start_context = 0;  // as CreateThread was given them
     uint32_t host_thread = 0;          // Horizon thread handle, for core placement
     uintptr_t host_pthread = 0;        // POSIX: the pthread, for XBE_SCHED
     X86Context* ctx = nullptr;
@@ -254,6 +255,9 @@ extern uint32_t g_launch_data_page_va;
 // called with the Xbox path of every file opened on a host file (NtCreateFile), when set; unattended runs use it to
 // time their input
 extern void (*g_on_open)(const char* name);
+// a title's hook, called as a thread is about to wait on one object by handle (NtWaitForSingleObjectEx), before the
+// wait: the thread (null for a host thread), the handle and its object
+extern void (*g_before_wait)(Thread* self, uint32_t handle, Object& o);
 // when set, the Xbox path of a file to open instead, or null for the file itself (a title setting that swaps a film)
 extern const char* (*g_redirect_file)(const char* name);
 
