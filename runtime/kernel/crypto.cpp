@@ -1,7 +1,14 @@
 #include "kernel/crypto.h"
 
+#include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <utility>
+
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+#include <arm_neon.h>
+#define XBE_SHA1_INSTRUCTIONS 1
+#endif
 
 namespace crypto {
 
@@ -16,7 +23,7 @@ static_assert(sizeof(Sha) <= 116, "must fit the console's SHA context");
 
 uint32_t Rol(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
 
-void Block(Sha& s, const uint8_t* p) {
+void BlockC(Sha& s, const uint8_t* p) {
     uint32_t w[80];
     for (int i = 0; i < 16; i++) w[i] = uint32_t(p[i * 4]) << 24 | uint32_t(p[i * 4 + 1]) << 16 | uint32_t(p[i * 4 + 2]) << 8 | p[i * 4 + 3];
     for (int i = 16; i < 80; i++) w[i] = Rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -41,6 +48,57 @@ void Block(Sha& s, const uint8_t* p) {
     s.h[4] += e;
 }
 
+#ifdef XBE_SHA1_INSTRUCTIONS
+// the A57's SHA1 instructions: four rounds each, the message schedule two more (a mission start autosave signs
+// 2.5 MB, about 70 ms by the C rounds on the console)
+void BlockArm(Sha& s, const uint8_t* p) {
+    uint32x4_t abcd = vld1q_u32(s.h), abcd_in = abcd;
+    uint32_t e = s.h[4], e_in = e;
+    uint32x4_t m[4];
+    for (int i = 0; i < 4; i++) m[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+    static const uint32_t kK[4] = {0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xCA62C1D6};
+    // group g: rounds 4g to 4g+3 with W[4g..4g+3] in m[g % 4], which then takes W[4g+16..4g+19]
+    for (int g = 0; g < 20; g++) {
+        const uint32x4_t wk = vaddq_u32(m[g % 4], vdupq_n_u32(kK[g / 5]));
+        const uint32_t e_next = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+        if (g < 5) abcd = vsha1cq_u32(abcd, e, wk);
+        else if (g < 10 || g >= 15) abcd = vsha1pq_u32(abcd, e, wk);
+        else abcd = vsha1mq_u32(abcd, e, wk);
+        e = e_next;
+        if (g < 16) m[g % 4] = vsha1su1q_u32(vsha1su0q_u32(m[g % 4], m[(g + 1) % 4], m[(g + 2) % 4]), m[(g + 3) % 4]);
+    }
+    vst1q_u32(s.h, vaddq_u32(abcd, abcd_in));
+    s.h[4] = e + e_in;
+}
+
+// the instructions unless XBE_SHA_INSTRUCTIONS=0, after they gave the C rounds' result for two blocks
+bool UseArm() {
+    static const bool use = [] {
+        const char* env = std::getenv("XBE_SHA_INSTRUCTIONS");
+        if (env && *env == '0') return false;
+        Sha a{}, b{};
+        uint8_t block[128];
+        for (int i = 0; i < 128; i++) block[i] = uint8_t(i * 37 + 11);
+        const uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+        std::memcpy(a.h, h, sizeof h);
+        std::memcpy(b.h, h, sizeof h);
+        for (int i = 0; i < 2; i++) {
+            BlockC(a, block + 64 * i);
+            BlockArm(b, block + 64 * i);
+        }
+        return std::memcmp(a.h, b.h, sizeof a.h) == 0;
+    }();
+    return use;
+}
+#endif
+
+void Block(Sha& s, const uint8_t* p) {
+#ifdef XBE_SHA1_INSTRUCTIONS
+    if (UseArm()) return BlockArm(s, p);
+#endif
+    BlockC(s, p);
+}
+
 }  // namespace
 
 void ShaInit(void* ctx) {
@@ -53,14 +111,21 @@ void ShaInit(void* ctx) {
     std::memcpy(ctx, &s, sizeof(s));
 }
 
+// whole blocks straight from the data, the rest through the context's buffer
 void ShaUpdate(void* ctx, const uint8_t* data, size_t len) {
     Sha s;
     std::memcpy(&s, ctx, sizeof(s));
-    for (size_t i = 0; i < len; i++) {
-        s.buf[s.bytes % 64] = data[i];
-        s.bytes++;
-        if (s.bytes % 64 == 0) Block(s, s.buf);
+    size_t have = size_t(s.bytes % 64);
+    s.bytes += len;
+    if (have) {
+        size_t n = std::min(64 - have, len);
+        std::memcpy(s.buf + have, data, n);
+        data += n;
+        len -= n;
+        if (have + n == 64) Block(s, s.buf);
     }
+    for (; len >= 64; data += 64, len -= 64) Block(s, data);
+    if (len) std::memcpy(s.buf, data, len);
     std::memcpy(ctx, &s, sizeof(s));
 }
 

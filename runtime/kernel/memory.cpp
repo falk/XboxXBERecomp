@@ -1,6 +1,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -44,6 +45,16 @@ namespace {
 
 constexpr uint64_t kChunk = 1u << 20;
 constexpr uint64_t kGpuAlign = 4u << 20;  // the device map alignment the GPU probe proved (gpuprobe, variant 6)
+// XBE_MEM_BLOCKS=1: runs are mapped in 2 MB granules from 2 MB aligned heap sources. The kernel maps an alias with
+// the largest translation block the virtual and physical addresses allow (2 MB blocks, 64 KB contiguous runs, else
+// 4 KB pages), and the heap's physical pages sit 2 MB aligned at 2 MB aligned heap addresses, so a 2 MB aligned
+// source at a 2 MB aligned guest address keeps the heap's large blocks; a 4 KB aligned source (the default) lands at
+// a random offset and is mapped page by page, one TLB entry per 4 KB of guest memory. Costs up to 2 MB of heap per
+// committed area (commits round out to whole granules). XBE_MEM_LOG=1 logs every run.
+constexpr uint64_t kLargeGranule = 2u << 20;
+bool g_large = false;
+bool g_log_runs = false;
+uint64_t g_mapped_bytes = 0;
 constexpr uint32_t kSvcCreateCodeMemory = 0x4B, kSvcControlCodeMemory = 0x4C, kSvcSetProcessMemoryPermission = 0x73,
                    kSvcMapProcessMemory = 0x74, kSvcMapProcessCodeMemory = 0x77, kSvcUnmapProcessCodeMemory = 0x78;
 std::vector<bool> g_mapped(size_t((1ull << 32) / kChunk), false);
@@ -64,7 +75,7 @@ bool g_wc_mirror = false;  // the write combined view is svcMapProcessMemory of 
 bool MapRun(uint64_t first, uint64_t end) {
     size_t len = size_t(end - first);
     // a 4 MB aligned run gets a 4 MB aligned source, so the GPU can map it (the contiguous view)
-    size_t align = (first % kGpuAlign == 0 && len % kGpuAlign == 0) ? kGpuAlign : 0x1000;
+    size_t align = (first % kGpuAlign == 0 && len % kGpuAlign == 0) ? kGpuAlign : g_large ? kLargeGranule : 0x1000;
     void* src = aligned_alloc(align, len);
     Result rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     Handle code = 0;
@@ -131,14 +142,20 @@ bool MapRun(uint64_t first, uint64_t end) {
     }
     std::memset(g_base + first, 0, len);
     g_runs.push_back({first, len, src, code, g_process_alias});
+    g_mapped_bytes += len;
+    if (g_log_runs)
+        LOGI("memory: run %08llX+%zX from %p (offset mod 2 MB %llX, mod 64 KB %llX), %llu KB mapped",
+             (unsigned long long)first, len, src, (unsigned long long)((u64(src) - first) & (kLargeGranule - 1)),
+             (unsigned long long)((u64(src) - first) & 0xFFFF), (unsigned long long)(g_mapped_bytes >> 10));
     for (uint64_t c = first; c < end; c += kChunk) g_mapped[size_t(c / kChunk)] = true;
     return true;
 }
 
 // maps the chunks of [first, end) not mapped yet
 bool MapChunks(uint64_t first, uint64_t end) {
-    first &= ~(kChunk - 1);
-    end = (end + kChunk - 1) & ~(kChunk - 1);
+    const uint64_t granule = g_large ? kLargeGranule : kChunk;
+    first &= ~(granule - 1);
+    end = (end + granule - 1) & ~(granule - 1);
     for (uint64_t c = first; c < end;) {
         if (g_mapped[size_t(c / kChunk)]) {
             c += kChunk;
@@ -194,6 +211,12 @@ bool Init() {
     g_process_alias = envGetOwnProcessHandle() != INVALID_HANDLE && envIsSyscallHinted(kSvcMapProcessCodeMemory) &&
                       envIsSyscallHinted(kSvcSetProcessMemoryPermission) && envIsSyscallHinted(kSvcUnmapProcessCodeMemory);
     g_code_memory = envIsSyscallHinted(kSvcCreateCodeMemory) && envIsSyscallHinted(kSvcControlCodeMemory);
+    {
+        const char* v = getenv("XBE_MEM_BLOCKS");
+        g_large = v && v[0] == '1';
+        v = getenv("XBE_MEM_LOG");
+        g_log_runs = v && v[0] == '1';
+    }
     if (!g_process_alias && !g_code_memory) {
         LOGE("memory: the loader allows neither process code memory (svc 0x73, 0x77, 0x78) nor code memory (0x4B, 0x4C)");
         return false;
@@ -203,7 +226,8 @@ bool Init() {
     uint8_t* aligned = at ? reinterpret_cast<uint8_t*>((uintptr_t(at) + kGpuAlign - 1) & ~uintptr_t(kGpuAlign - 1)) : nullptr;
     if (at && virtmemAddReservation(at, size + kGpuAlign)) g_base = aligned;
     virtmemUnlock();
-    LOGI("memory: guest RAM by %s", g_process_alias ? "process code memory aliases (GPU mappable)" : "code memory (CPU only)");
+    LOGI("memory: guest RAM by %s, %s", g_process_alias ? "process code memory aliases (GPU mappable)" : "code memory (CPU only)",
+         g_large ? "2 MB granules (XBE_MEM_BLOCKS=1)" : "1 MB chunks");
     if (g_base && !MapChunks(kContiguousBase, kContiguousBase + kPhysicalSize)) g_base = nullptr;
     // the write combined view: the same pages through svcMapProcessMemory on this process (possible over process code
     // memory aliases, not over code memory), else pages of its own; only the XMV film decoder writes through it

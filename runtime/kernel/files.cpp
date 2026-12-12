@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -196,6 +197,15 @@ constexpr bool kCacheReads = false;
 
 std::atomic<uint64_t> g_transfers{0}, g_fs_requests{0};  // the title's reads and writes, the host's fs requests
 
+// XBE_FILE_TRACE=1: every write, size and rename of a file open for writing logged (the saves' pattern)
+bool TraceWrites() {
+    static const bool on = [] {
+        const char* e = std::getenv("XBE_FILE_TRACE");
+        return e && *e == '1';
+    }();
+    return on;
+}
+
 struct Stream {
     FILE* fp = nullptr;
     std::mutex io;
@@ -229,12 +239,20 @@ struct File : Object {
     std::shared_ptr<Stream> stream;  // fp is this shared read only stream's (it closes the file)
     std::vector<uint8_t> gather;     // writes not on the host yet, from gather_at; under Io()
     uint64_t gather_at = 0;
+    // what the title wrote through this handle and what that cost on the host, for the log at close
+    uint32_t title_writes = 0, host_writes = 0, host_other = 0;
+    uint64_t title_bytes = 0;
+    double host_ms = 0;
+    std::chrono::steady_clock::time_point opened = std::chrono::steady_clock::now();
     std::mutex& Io() { return stream ? stream->io : io; }
     // the gathered writes to the host, before anything that reads, sizes, renames or closes the file; under Io()
     bool FlushWrites() {
         if (gather.empty()) return true;
+        auto t = std::chrono::steady_clock::now();
         bool ok = fseeko(fp, off_t(gather_at), SEEK_SET) == 0 &&
                   std::fwrite(gather.data(), 1, gather.size(), fp) == gather.size();
+        host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+        host_writes++;
         g_fs_requests++;
         if (!ok) LOGE("files: %zu bytes of %s not written", gather.size(), host.string().c_str());
         gather.clear();
@@ -251,14 +269,31 @@ struct File : Object {
         }
         if (fp && !stream) {
             FlushWrites();
+            auto t = std::chrono::steady_clock::now();
             std::fclose(fp);
+            host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         }
+        if (title_writes)
+            LOG_FIRST(256, "files: %s written: %u writes, %llu bytes, %u host writes and %u other requests, %.1f ms on "
+                      "the host, %.0f ms open", xbox.c_str(), title_writes, (unsigned long long)title_bytes, host_writes,
+                      host_other, host_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opened).count());
         stream.reset();  // Horizon removes no file still open
         if (delete_on_close) {
             std::error_code ec;
             fs::remove(host, ec);
             ForgetHostListings();
         }
+    }
+};
+
+// a host request on a written file's behalf that is no write (size, sync, information), timed for its log
+struct HostOther {
+    File& f;
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    explicit HostOther(File& file) : f(file) {}
+    ~HostOther() {
+        f.host_other++;
+        f.host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     }
 };
 
@@ -743,6 +778,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
     LOG_FIRST(400, "open %s (%s)", name.c_str(), mode);
+    if (f->writable) LOG_FIRST(256, "files: %s opened for writing (%s, disposition %u)", name.c_str(), mode, disposition);
     if (g_on_open) g_on_open(name.c_str());
     return kSuccess;
 }
@@ -823,9 +859,13 @@ static size_t Write(File& f, uint64_t pos, const void* src, size_t len) {
         return len;
     }
     if (!f.FlushWrites()) return 0;
+    auto t = std::chrono::steady_clock::now();
     Seek(f.fp, pos);
     g_fs_requests++;
-    return mem::FileWrite(src, len, f.fp);
+    f.host_writes++;
+    size_t n = mem::FileWrite(src, len, f.fp);
+    f.host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    return n;
 }
 
 // pages is the FILE_SEGMENT_ELEMENT array for scatter and gather, 0 for one buffer
@@ -839,6 +879,10 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     uint64_t pos = Offset(*f, off);
     g_transfers++;
     if (f->fp && !write && !f->FlushWrites()) return Finish(*f, 0xC0000185, 0, event, apc, apc_ctx, iosb);  // I/O error
+    if (write) {
+        f->title_writes++, f->title_bytes += len;
+        if (TraceWrites()) LOGI("files: write %s at %llu, %u bytes", f->xbox.c_str(), (unsigned long long)pos, len);
+    }
     uint32_t n = 0;
     while (n < len) {
         uint32_t at = pages ? R32(pages + n / 0x1000 * 8) + n % 0x1000 : buf + n;
@@ -881,6 +925,7 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
     if (!f->entry) {
         std::lock_guard<std::mutex> lock(f->Io());  // the flush moves a shared stream's position
         f->FlushWrites();
+        HostOther timed(*f);
         host = Describe(f->host, f->fp);
     }
     uint64_t size = f->dir ? 0 : f->entry ? f->entry->size : host.size;
@@ -924,6 +969,8 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     auto f = FileFromHandle(h);
     if (!f) return kInvalidHandle;
     if ((f->entry || f->cdrom) && cls != 14 && cls != 4) return kAccessDenied;
+    if (TraceWrites() && f->writable)
+        LOGI("files: set information %u of %s: %llu", cls, f->xbox.c_str(), (unsigned long long)(cls == 13 ? G<uint8_t>(in) : R64(in)));
     std::error_code ec;
     switch (cls) {
         case 14:  // position
@@ -934,6 +981,7 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             if (f->fp) {
                 std::lock_guard<std::mutex> lock(f->Io());
                 f->FlushWrites();
+                HostOther timed(*f);
                 uint64_t size = Describe(f->host, f->fp).size;
                 if (cls == 20 || R64(in) < size) {
 #ifdef _WIN32
@@ -1119,6 +1167,7 @@ KERNEL_EXPORT(198, NtFlushBuffersFile, 2) {
         if (f->fp && f->writable) {
             std::lock_guard<std::mutex> lock(f->Io());
             f->FlushWrites();
+            HostOther timed(*f);
             std::fflush(f->fp);
         }
     IoStatus(a[1], kSuccess, 0);
