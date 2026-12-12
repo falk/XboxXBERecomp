@@ -9,6 +9,7 @@
 
 #include "analysis.h"
 #include "codegen.h"
+#include "summary.h"
 
 namespace fs = std::filesystem;
 
@@ -51,6 +52,35 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //   [xbe] x87_static_stack = false  keep every x87 stack in ctx (the dynamic X87_ST code); --x87-dynamic does the same
 //   [xbe] x87_static_ratio = 2  the static stack only where x87 instructions are at least this many per call (each call
 //     costs a sync of the locals), 0 for every function whose stack depth is static
+//   [xbe] disp_fold = true  a memory operand of one register and a displacement within 64 KB is addressed as
+//     base + register + displacement in 64 bits, not wrapped at 4 GB (X86_EP), so accesses through one register share
+//     its address and take the displacement as the load's offset; no valid guest pointer is within 64 KB of 0 or 4 GB
+//   [xbe] icall_cache = true  each indirect call or jump keeps its last target and host function in a word of its own
+//     (x86_icall_site), the dispatch table read only on a miss
+//   [xbe] icall_profile = true  diagnostic per-callsite/target counts (requires icall_cache), logged periodically
+//   [[icall_target]] at, target  guarded direct path for an observed indirect CALL target; all other targets use
+//     normal indirect dispatch. Both addresses must be decoded; catch continuations and kernel slots are rejected.
+//   [xbe] hot_functions = "file" or [address, ...]  these functions go together, in this order, into
+//     x86_recomp.hot.cpp (one object, so one run of code: fewer i-cache and TLB misses); a file (from the config's
+//     folder) holds one hex address per line, '#' starts a comment
+//   [xbe] call_summaries = true  a direct call writes back to ctx only the registers its callee may read and reloads
+//     only those it may change (interprocedural summaries, summary.cpp)
+//   [xbe] summary_exceptions = [function, ...]  force full incoming call synchronization for these entries;
+//     entries must be discovered functions. Included lists are combined. Existing native/SEH exclusions remain.
+//   [xbe] inline_leaf = true  inline exact ret / 32-bit GPR mov+ret leaves (requires call_summaries)
+//   [xbe] call_keep_gprs = true or [caller, ...]  keep GPR locals that a direct callee is proven to preserve;
+//     SIMD registers keep the normal reload policy. Requires call_summaries. Default false. Use a caller list
+//     to avoid functions where longer live ranges increase host stack spills. No new ABI assumptions.
+//   [xbe] native_sources = ["src", ...]  host source folders (from the game folder): a function any of them names as
+//     sub_XXXXXXXX may be replaced by a host function and is never summarised
+//   [xbe] native_source_comments = false  opt-in C/C++ program scan; keep declarations/calls/literals, ignore comments
+//   [xbe] flag_liveness = true  a function loads at entry only the flags it may read before writing, a tail call saves
+//     only the flags its target may read
+//   [xbe] rep_inline = true  rep movs and rep stos work on the function's register locals (no context sync around
+//     them)
+//   [xbe] rep_value = true or [caller, ...]  value-return MOVS/STOS helpers instead of address-taken caller locals;
+//   [xbe] rep_small = true or [caller, ...]  short element copies for compile-time-known REP MOVS counts <= 16;
+//     requires rep_inline. A list avoids callers where host register pressure increases spills.
 //   [abi] name = ["esi", "stack", ...]  where a [symbols] function takes each API argument when the image does not
 //     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
@@ -92,6 +122,119 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if (auto v = t["xbe"]["pointer_seeds"].value<bool>()) cfg.pointer_seeds = *v;
     if (auto v = t["xbe"]["x87_static_stack"].value<bool>()) cfg.x87_static_stack = *v;
     if (auto v = t["xbe"]["x87_static_ratio"].value<double>()) cfg.x87_static_ratio = *v;
+    if (auto v = t["xbe"]["disp_fold"].value<bool>()) cfg.disp_fold = *v;
+    if (auto v = t["xbe"]["icall_cache"].value<bool>()) cfg.icall_cache = *v;
+    if (auto profile = t["xbe"]["icall_profile"]) {
+        auto v = profile.value<bool>();
+        if (!v) {
+            std::fprintf(stderr, "%s: [xbe] icall_profile: expected a bool\n", path.string().c_str());
+            return false;
+        }
+        cfg.icall_profile = *v;
+    }
+    if (auto a = t["xbe"]["hot_functions"].as_array())
+        for (auto& i : *a) cfg.hot_functions.push_back(uint32_t(i.value_or(int64_t(0))));
+    if (auto v = t["xbe"]["hot_functions"].value<std::string>()) {
+        std::ifstream hf(dir / *v);
+        if (!hf) {
+            std::fprintf(stderr, "%s: [xbe] hot_functions: cannot open %s\n", path.string().c_str(), (dir / *v).string().c_str());
+            return false;
+        }
+        for (std::string l; std::getline(hf, l);) {
+            l = l.substr(0, l.find('#'));
+            size_t b = l.find_first_not_of(" \t\r");
+            if (b == std::string::npos) continue;
+            cfg.hot_functions.push_back(uint32_t(std::stoul(l.substr(b), nullptr, 16)));
+        }
+    }
+    if (auto v = t["xbe"]["call_summaries"].value<bool>()) cfg.call_summaries = *v;
+    if (auto node = t["xbe"]["inline_leaf"]) {
+        auto value = node.value<bool>();
+        if (!value) {
+            std::fprintf(stderr, "%s: [xbe] inline_leaf: expected a bool\n", path.string().c_str());
+            return false;
+        }
+        cfg.inline_leaf = *value;
+    }
+    if (auto exceptions = t["xbe"]["summary_exceptions"]) {
+        auto array = exceptions.as_array();
+        if (!array) {
+            std::fprintf(stderr, "%s: [xbe] summary_exceptions: expected a function address array\n", path.string().c_str());
+            return false;
+        }
+        for (auto& item : *array) {
+            auto value = item.value<int64_t>();
+            if (!value || *value < 0 || uint64_t(*value) > UINT32_MAX) {
+                std::fprintf(stderr, "%s: [xbe] summary_exceptions: expected 32-bit function addresses\n", path.string().c_str());
+                return false;
+            }
+            cfg.summary_exceptions.insert(uint32_t(*value));
+        }
+    }
+    if (auto keep = t["xbe"]["call_keep_gprs"]) {
+        if (auto v = keep.value<bool>()) cfg.call_keep_gprs = *v;
+        else if (auto a = keep.as_array()) {
+            for (auto& item : *a) {
+                auto v = item.value<int64_t>();
+                if (!v || *v < 0 || uint64_t(*v) > UINT32_MAX) {
+                    std::fprintf(stderr, "%s: [xbe] call_keep_gprs: expected 32-bit caller addresses\n", path.string().c_str());
+                    return false;
+                }
+                cfg.call_keep_gpr_functions.insert(uint32_t(*v));
+            }
+        } else {
+            std::fprintf(stderr, "%s: [xbe] call_keep_gprs: expected a bool or caller address array\n", path.string().c_str());
+            return false;
+        }
+    }
+    if (auto v = t["xbe"]["flag_liveness"].value<bool>()) cfg.flag_liveness = *v;
+    if (auto v = t["xbe"]["rep_inline"].value<bool>()) cfg.rep_inline = *v;
+    if (auto node = t["xbe"]["rep_small"]) {
+        cfg.rep_small = false;
+        cfg.rep_small_functions.clear();
+        if (auto v = node.value<bool>()) cfg.rep_small = *v;
+        else if (auto a = node.as_array()) {
+            for (const auto& item : *a) {
+                auto v = item.value<int64_t>();
+                if (!v || *v < 0 || uint64_t(*v) > UINT32_MAX) {
+                    std::fprintf(stderr, "%s: [xbe] rep_small: expected 32-bit caller addresses\n", path.string().c_str());
+                    return false;
+                }
+                cfg.rep_small_functions.insert(uint32_t(*v));
+            }
+        } else {
+            std::fprintf(stderr, "%s: [xbe] rep_small: expected a bool or caller address array\n", path.string().c_str());
+            return false;
+        }
+    }
+    if (auto node = t["xbe"]["rep_value"]) {
+        cfg.rep_value = false;
+        cfg.rep_value_functions.clear();
+        if (node.is_boolean()) cfg.rep_value = *node.value<bool>();
+        else if (auto a = node.as_array()) {
+            for (const auto& item : *a) {
+                auto v = item.value<int64_t>();
+                if (!item.is_integer() || !v || *v < 0 || uint64_t(*v) > UINT32_MAX) {
+                    std::fprintf(stderr, "%s: [xbe] rep_value: expected 32-bit caller addresses\n", path.string().c_str());
+                    return false;
+                }
+                cfg.rep_value_functions.insert(uint32_t(*v));
+            }
+        } else {
+            std::fprintf(stderr, "%s: [xbe] rep_value: expected a bool or caller address array\n", path.string().c_str());
+            return false;
+        }
+    }
+    if (auto a = t["xbe"]["native_sources"].as_array())
+        for (auto& i : *a)
+            if (auto s = i.value<std::string>()) cfg.native_sources.push_back(*s);
+    if (auto node = t["xbe"]["native_source_comments"]) {
+        if (!node.is_boolean()) {
+            std::fprintf(stderr, "%s: [xbe] native_source_comments: expected a bool\n", path.string().c_str());
+            return false;
+        }
+        cfg.native_source_comments = *node.value<bool>();
+    }
     if (auto a = t["xbe"]["code_sections"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.code_sections.push_back(*s);
@@ -135,6 +278,16 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         std::fprintf(stderr, "%s: bad [[%s]] entry\n", path.string().c_str(), key);
         return false;
     };
+    if (t["icall_target"] && !t["icall_target"].is_array()) return bad("icall_target (expected array)");
+    if (auto a = t["icall_target"].as_array())
+        for (auto& e : *a) {
+            auto h = e.as_table();
+            auto at = Num(h, "at"), target = Num(h, "target");
+            if (!at || !target || *at < 0 || *target < 0 || uint64_t(*at) > UINT32_MAX || uint64_t(*target) > UINT32_MAX)
+                return bad("icall_target");
+            if (!cfg.icall_targets.emplace(uint32_t(*at), uint32_t(*target)).second)
+                return bad("icall_target (duplicate callsite)");
+        }
     if (auto a = t["hook"].as_array())
         for (auto& e : *a) {
             auto h = e.as_table();
@@ -214,7 +367,29 @@ int main(int argc, char** argv) {
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    // Dependencies apply to the final merged configuration, not each include
+    // before its parent has supplied or overridden related options.
+    if (cfg.icall_profile && !cfg.icall_cache) {
+        std::fprintf(stderr, "%s: [xbe] icall_profile requires icall_cache\n", cfg_path.string().c_str());
+        return 1;
+    }
+    if ((cfg.call_keep_gprs || !cfg.call_keep_gpr_functions.empty()) && !cfg.call_summaries) {
+        std::fprintf(stderr, "%s: [xbe] call_keep_gprs requires call_summaries\n", cfg_path.string().c_str());
+        return 1;
+    }
     if (x87_dynamic) cfg.x87_static_stack = false;
+    if (cfg.inline_leaf && !cfg.call_summaries) {
+        std::fprintf(stderr, "%s: [xbe] inline_leaf requires call_summaries\n", cfg_path.string().c_str());
+        return 1;
+    }
+    if ((cfg.rep_small || !cfg.rep_small_functions.empty()) && !cfg.rep_inline) {
+        std::fprintf(stderr, "%s: [xbe] rep_small requires rep_inline\n", cfg_path.string().c_str());
+        return 1;
+    }
+    if ((cfg.rep_value || !cfg.rep_value_functions.empty()) && !cfg.rep_inline) {
+        std::fprintf(stderr, "%s: [xbe] rep_value requires rep_inline\n", cfg_path.string().c_str());
+        return 1;
+    }
     for (auto& [name, locs] : cfg.abi)
         if (!cfg.symbols.count(name)) {
             std::fprintf(stderr, "%s: [abi] %s is not a [symbols] name\n", args[0].c_str(), name.c_str());
@@ -223,6 +398,11 @@ int main(int argc, char** argv) {
     fs::path root = cfg_path.parent_path().parent_path();  // the config sits in <game>/config
     fs::path xbe_path = args.size() > 1 ? fs::path(args[1]) : root / cfg.xbe_path;
     fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
+    if (cfg.call_summaries || cfg.flag_liveness) {
+        std::vector<std::string> dirs;
+        for (auto& d : cfg.native_sources) dirs.push_back((root / d).string());
+        cfg.native = ScanNative(dirs, cfg.native_source_comments);
+    }
 
     std::ifstream f(xbe_path, std::ios::binary);
     if (!f) {
@@ -246,6 +426,12 @@ int main(int argc, char** argv) {
 
     Analysis an(img, cfg);
     an.Run();
+    for (uint32_t address : cfg.summary_exceptions) {
+        if (!an.functions.count(address)) {
+            std::fprintf(stderr, "[xbe] summary_exceptions: %08X is not a discovered function entry\n", address);
+            return 1;
+        }
+    }
     if (!CheckOverrides(an)) return 1;
     fs::create_directories(out_dir);
     CodeGen gen(an, out_dir);

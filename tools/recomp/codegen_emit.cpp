@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstring>
+#include <functional>
 
 #include "codegen.h"
 
@@ -58,7 +59,83 @@ static size_t StatementEnd(const std::string& s, size_t p) {
 
 static const char* const kGprs[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
 
-static std::string PromoteRegs(const std::string& body, const std::set<std::string>& hooks, std::string& prologue) {
+// disp_fold: in each instruction statement "{ uint32_t ea = (uint32_t)(ctx.REG + 0xDu); ...", with D within 64 KB
+// either way, the accesses X86_MEMn(ea) and X86_PTR(T, ea) go through ep = base + REG + D computed in 64 bits
+// (X86_EP), where the compiler can share base + REG among the accesses of one register and fold D into the
+// load or store. That address differs from base + (uint32_t)(REG + D) only when REG + D wraps at 4 GB, which no
+// valid pointer does (none is within 64 KB of 0 or 4 GB: the image starts at 0x10000). Other uses of ea stay.
+static std::string FoldDisp(const std::string& body) {
+    static const char* const kMem[] = {"X86_MEM8(ea)", "X86_MEM16(ea)", "X86_MEM32(ea)", "X86_MEM64(ea)", "X86_MEMF32(ea)",
+                                       "X86_MEMF64(ea)"};
+    static const char* const kEMem[] = {"X86_EMEM8(ep)", "X86_EMEM16(ep)", "X86_EMEM32(ep)", "X86_EMEM64(ep)",
+                                        "X86_EMEMF32(ep)", "X86_EMEMF64(ep)"};
+    const std::string head = "\t{ uint32_t ea = (uint32_t)(ctx.";
+    std::string out;
+    out.reserve(body.size() + body.size() / 8);
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t eol = body.find('\n', pos);
+        if (eol == std::string::npos) eol = body.size();
+        std::string line = body.substr(pos, eol - pos);
+        pos = eol + 1;
+        // "\t{ uint32_t ea = (uint32_t)(ctx.REG + 0xDu); "
+        unsigned d = 0;
+        int n = 0;
+        char reg[4] = {};
+        bool fold = line.compare(0, head.size(), head) == 0 &&
+                    std::sscanf(line.c_str() + head.size(), "%3[a-z] + 0x%Xu); %n", reg, &d, &n) == 2 && n > 0;
+        if (fold) {
+            fold = false;
+            for (const char* g : kGprs) fold |= std::strcmp(reg, g) == 0;
+            fold &= d < 0x10000u || d >= 0xFFFF0000u;
+        }
+        if (fold) {
+            size_t rest = head.size() + n;
+            std::string tail = line.substr(rest);
+            bool any = false;
+            for (int k = 0; k < 6; k++)
+                for (size_t p = tail.find(kMem[k]); p != std::string::npos; p = tail.find(kMem[k], p)) {
+                    tail.replace(p, std::strlen(kMem[k]), kEMem[k]);
+                    any = true;
+                }
+            for (size_t p = tail.find("X86_PTR("); p != std::string::npos; p = tail.find("X86_PTR(", p + 1)) {
+                size_t c = tail.find(", ea)", p);
+                size_t close = tail.find(')', p);
+                if (c == std::string::npos || close != c + 4) continue;
+                std::string type = tail.substr(p + 8, c - (p + 8));
+                tail.replace(p, c + 5 - p, "((" + type + "*)ep)");
+                any = true;
+            }
+            if (any) {
+                line = line.substr(0, rest) + F("uint8_t* ep = X86_EP(ctx.%s, 0x%Xu); ", reg, d) + tail;
+            }
+        }
+        // the same for an address used in place: X86_MEMn((uint32_t)(ctx.REG + 0xDu)) (indirect calls, push [mem])
+        for (int k = 0; k < 6; k++) {
+            std::string m = std::string(kMem[k]).substr(0, std::strlen(kMem[k]) - 3) + "(uint32_t)(ctx.";
+            for (size_t p = line.find(m); p != std::string::npos; p = line.find(m, p + 1)) {
+                unsigned dd = 0;
+                int nn = 0;
+                char r[4] = {};
+                if (std::sscanf(line.c_str() + p + m.size(), "%3[a-z] + 0x%Xu))%n", r, &dd, &nn) != 2 || nn <= 0) continue;
+                bool ok = false;
+                for (const char* g : kGprs) ok |= std::strcmp(r, g) == 0;
+                if (!ok || !(dd < 0x10000u || dd >= 0xFFFF0000u)) continue;
+                std::string e = std::string(kEMem[k]).substr(0, std::strlen(kEMem[k]) - 3) + F("X86_EP(ctx.%s, 0x%Xu))", r, dd);
+                line.replace(p, m.size() + nn, e);
+            }
+        }
+        out += line;
+        if (eol < body.size()) out += '\n';
+    }
+    return out;
+}
+
+// With call summaries (sum given), a direct call writes back only the registers its callee may read (or may leave as
+// they were on some path) and reloads those and the ones it may change; a tail call leaves out the registers its
+// target always sets without reading.
+static std::string PromoteRegs(const std::string& body, const std::set<std::string>& hooks, std::string& prologue,
+                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls, bool keep_gprs) {
     bool xmm[8] = {}, mm[8] = {}, gpr[8] = {};
     bool any = false;
     for (size_t p = body.find("x86_xmm"); p != std::string::npos; p = body.find("x86_xmm", p + 1))
@@ -76,29 +153,56 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
     for (size_t p = body_fz.find("X86_FZ_RELOAD;"); p != std::string::npos; p = body_fz.find("X86_FZ_RELOAD;", p))
         body_fz.replace(p, 14, fz ? "x86_fz = x86_fzmask(ctx.mxcsr);" : "");
     if (!any) return body_fz;
-    std::string save, load;
+    std::string save, load, fz_load;
+    struct Piece {
+        uint32_t bit;
+        std::string save, load;
+    };
+    std::vector<Piece> pieces;  // in the order of save and load
     if (fz) {
         prologue += "\tuint32_t x86_fz = x86_fzmask(ctx.mxcsr);\n";
-        load += "x86_fz = x86_fzmask(ctx.mxcsr); ";
+        fz_load = "x86_fz = x86_fzmask(ctx.mxcsr); ";
+        load += fz_load;
     }
     for (int r = 0; r < 8; r++)
         if (gpr[r]) {
             prologue += F("\tuint32_t x86_%s = ctx.%s;\n", kGprs[r], kGprs[r]);
-            save += F("ctx.%s = x86_%s; ", kGprs[r], kGprs[r]);
-            load += F("x86_%s = ctx.%s; ", kGprs[r], kGprs[r]);
+            pieces.push_back({1u << r, F("ctx.%s = x86_%s; ", kGprs[r], kGprs[r]), F("x86_%s = ctx.%s; ", kGprs[r], kGprs[r])});
         }
     for (int i = 0; i < 8; i++) {
         if (xmm[i]) {
             prologue += F("\tx86_v4u x86_xmm%d = x86_vu(ctx.xmm[%d]);\n", i, i);
-            save += F("ctx.xmm[%d] = x86_xm(x86_xmm%d); ", i, i);
-            load += F("x86_xmm%d = x86_vu(ctx.xmm[%d]); ", i, i);
+            pieces.push_back({1u << (8 + i), F("ctx.xmm[%d] = x86_xm(x86_xmm%d); ", i, i), F("x86_xmm%d = x86_vu(ctx.xmm[%d]); ", i, i)});
         }
         if (mm[i]) {
             prologue += F("\tuint64_t x86_mm%d = ctx.mm[%d];\n", i, i);
-            save += F("ctx.mm[%d] = x86_mm%d; ", i, i);
-            load += F("x86_mm%d = ctx.mm[%d]; ", i, i);
+            pieces.push_back({1u << (16 + i), F("ctx.mm[%d] = x86_mm%d; ", i, i), F("x86_mm%d = ctx.mm[%d]; ", i, i)});
         }
     }
+    for (auto& p : pieces) {
+        save += p.save;
+        load += p.load;
+    }
+    // the sync of a direct call to a summarised function: the registers it may read or keep go to ctx, and come back
+    // with those it may change. A register that went to ctx comes back even when the callee keeps it: on A64 the
+    // reload is cheaper than holding the value across the call (callee-saved registers run out, and the compiler
+    // spills it to the host stack instead). call_keep_gprs instead retains proven-preserved GPR locals; its caller
+    // list allows that tradeoff to be chosen per function. One the callee neither reads nor changes stays in its
+    // local. esp always goes and comes back (it is the callee's stack).
+    auto call_sync = [&](const Summary& cs, bool tail, std::string& sv, std::string& ld) {
+        uint32_t sm = tail ? Summary::kAll & ~(cs.must & ~cs.reads) : cs.reads | (cs.writes & ~cs.must);
+        // SIMD locals can require full-width host stack spills across a call.
+        // GPRs may instead stay in native callee-saved registers when the
+        // summary proves that their guest value cannot change.
+        uint32_t lm = (sm & (keep_gprs ? ~0xFFu : ~0u)) | cs.writes;
+        sv.clear();
+        ld = tail ? "" : fz_load;
+        for (auto& p : pieces) {
+            bool esp = p.bit == 1u << 4;
+            if (esp || (sm & p.bit)) sv += p.save;
+            if (!tail && (esp || (lm & p.bit))) ld += p.load;
+        }
+    };
     // registers to locals
     std::string s;
     s.reserve(body_fz.size() + body_fz.size() / 4);
@@ -131,7 +235,7 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
     auto starts_call = [&](size_t i, bool& is_hook) -> bool {
         is_hook = false;
         if (i > 0 && IdentChar(s[i - 1])) return false;
-        static const char* names[] = {"x86_icall(ctx, base", "x86_icall_fast(ctx, base", "x86_kernel(ctx, base", "x86_trap(ctx,",
+        static const char* names[] = {"x86_icall(ctx, base", "x86_icall_fast(ctx, base", "x86_icall_site(ctx, base", "x86_icall_site_profile(ctx, base", "x86_kernel(ctx, base", "x86_trap(ctx,",
                                       "x86_priv(ctx,", "x86_cpuid(ctx)", "x86_rep_movs(ctx,", "x86_rep_stos(ctx,"};
         for (const char* n : names)
             if (s.compare(i, std::strlen(n), n) == 0) return true;
@@ -169,7 +273,15 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
                     else o += save;
                     o += s.substr(i, e - i) + " " + load;
                 } else {
-                    o += "{ " + save + s.substr(i, e - i) + " " + load + "}";
+                    const Summary* cs = nullptr;
+                    if (sum && s.compare(i, 4, "sub_") == 0) cs = sum(uint32_t(std::stoul(s.substr(i + 4, 8), nullptr, 16)));
+                    if (cs) {
+                        std::string sv, ld;
+                        call_sync(*cs, s.compare(e, 8, " return;") == 0, sv, ld);
+                        o += "{ " + sv + s.substr(i, e - i) + " " + ld + "}";
+                        if (calls) ++*calls;
+                    } else
+                        o += "{ " + save + s.substr(i, e - i) + " " + load + "}";
                 }
                 i = e;
                 continue;
@@ -281,12 +393,27 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     std::string out;
     out += F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());
     if (seh) out += "\tconst uint32_t x86_frame = ctx.esp;\n\ttry {\n";
-    out += "\tX86_LOAD_FLAGS();\n\tuint32_t ca = 0, cb = 0;\n\t(void)ca; (void)cb;\n";
+    // with flag liveness only the flags the function may read before writing come from ctx (summary.cpp)
+    const Summary* fs_ = sums_on_ && an_.cfg.flag_liveness ? sums_.Find(entry) : nullptr;
+    if (fs_ && !fs_->fixed && fs_->flags != Summary::kFlags) {
+        static const char* const names[5] = {"cf", "zf", "sf", "of", "pf"};
+        std::string l;
+        for (int k = 0; k < 5; k++) l += F("%s%s = %s", k ? ", " : "", names[k], fs_->flags & (1u << k) ? F("ctx.%s", names[k]).c_str() : "0");
+        out += "\tuint32_t " + l + ";\n";
+    } else
+        out += "\tX86_LOAD_FLAGS();\n";
+    out += "\tuint32_t ca = 0, cb = 0;\n\t(void)ca; (void)cb;\n";
     if (uses_fcmp) out += "\tfloat fa = 0, fb = 0;\n\t(void)fa; (void)fb;\n";
     std::set<std::string> hook_names;
     for (auto& [hva, h] : an_.cfg.hooks) hook_names.insert(h.call);
     std::string prologue;
-    body_ = PromoteRegs(body_, hook_names, prologue);
+    if (an_.cfg.disp_fold) body_ = FoldDisp(body_);
+    std::function<const Summary*(uint32_t)> sum;
+    if (sums_on_ && an_.cfg.call_summaries) sum = [this](uint32_t t) { return CallSummary(t); };
+    size_t calls = 0;
+    const bool keep_gprs = an_.cfg.call_keep_gprs || an_.cfg.call_keep_gpr_functions.count(entry);
+    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs);
+    sync_calls_ += calls;
     out += prologue;
     if (x87_static_) out += X87Prologue();
     // code below the entry (a shared tail reached by a jump) is emitted first, so enter by label
@@ -378,10 +505,35 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
     }
 }
 
+bool CodeGen::CheckIcallTargets() const {
+    for (auto [at, target] : an_.cfg.icall_targets) {
+        const Insn* info = an_.InsnAt(at);
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        bool valid = info && info->flow == Flow::CallIndirect && an_.Decode(at, in, ops) &&
+                     (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER || ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) &&
+                     an_.functions.count(target) && !an_.continuations.count(target);
+        if (valid && ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base == ZYDIS_REGISTER_NONE &&
+            ops[0].mem.index == ZYDIS_REGISTER_NONE && ops[0].mem.segment != ZYDIS_REGISTER_FS &&
+            uint32_t(ops[0].mem.disp.value) >= an_.img.kernel_thunk &&
+            uint32_t(ops[0].mem.disp.value) < an_.img.kernel_thunk + 0x400) valid = false;
+        if (!valid) {
+            std::fprintf(stderr, "[[icall_target]] %08X -> %08X: expected an indirect CALL and a decoded non-continuation target (not a kernel slot)\n", at, target);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool CodeGen::Run() {
     std::vector<uint32_t> funcs(an_.functions.begin(), an_.functions.end());
     std::sort(funcs.begin(), funcs.end());
+    if (!CheckIcallTargets()) return false;
     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
+    if (an_.cfg.call_summaries || an_.cfg.flag_liveness) {
+        sums_.Run(an_, an_.cfg.native);
+        sums_on_ = true;
+    }
 
     // symbols the host binds to by name; one missing from this image gets a placeholder address whose
     // recompiled body traps, so the host override still links
@@ -432,18 +584,55 @@ bool CodeGen::Run() {
         weight[i] = an_.Body(funcs[i]).size() + 8;
         total += weight[i];
     }
+    // hot_functions: listed functions leave the partitions for x86_recomp.hot.cpp, in the listed order
+    std::vector<uint32_t> hot;
+    std::set<uint32_t> hot_set;
+    for (uint32_t f : an_.cfg.hot_functions)
+        if (an_.functions.count(f) && hot_set.insert(f).second) hot.push_back(f);
+    // the partition's text, with its icall_cache words declared after the include
+    auto partition = [&](const std::string& funcs_text) {
+        std::string text = "#include \"x86_recomp_shared.h\"\n\n";
+        if (icache_n_) text += F("static uint64_t x86_icache[%zu];\n\n", icache_n_);
+        return text + funcs_text;
+    };
+    if (!hot.empty()) {
+        total = 0;
+        for (size_t i = 0; i < funcs.size(); i++)
+            if (!hot_set.count(funcs[i])) total += weight[i];
+    }
     uint32_t parts = std::max<uint32_t>(1, an_.cfg.partitions);
     size_t per = total / parts + 1;
     size_t fi = 0;
     for (uint32_t p = 0; p < parts; p++) {
-        std::string text = "#include \"x86_recomp_shared.h\"\n\n";
+        std::string text;
         size_t acc = 0;
+        icache_n_ = 0;
         while (fi < funcs.size() && (acc < per || p == parts - 1)) {
-            text += EmitFunction(funcs[fi]);
-            acc += weight[fi];
+            if (!hot_set.count(funcs[fi])) {
+                text += EmitFunction(funcs[fi]);
+                acc += weight[fi];
+            }
             fi++;
         }
-        WriteIfChanged(out_ / F("x86_recomp.%u.cpp", p), text);
+        WriteIfChanged(out_ / F("x86_recomp.%u.cpp", p), partition(text));
+    }
+    // the hot functions in partitions of the same size, x86_recomp.hot.N.cpp (their objects link next to each other)
+    std::set<std::string> hot_files;
+    for (size_t hi = 0; hi < hot.size();) {
+        std::string text;
+        size_t acc = 0;
+        icache_n_ = 0;
+        for (; hi < hot.size() && acc < per; hi++) {
+            text += EmitFunction(hot[hi]);
+            acc += an_.Body(hot[hi]).size() + 8;
+        }
+        std::string name = F("x86_recomp.hot.%zu.cpp", hot_files.size());
+        hot_files.insert(name);
+        WriteIfChanged(out_ / name, partition(text));
+    }
+    for (auto& e : fs::directory_iterator(out_)) {  // left from an earlier run with more hot functions
+        std::string n = e.path().filename().string();
+        if (n.rfind("x86_recomp.hot.", 0) == 0 && !hot_files.count(n)) fs::remove(e.path());
     }
 
     std::string map = "#include \"x86_recomp_shared.h\"\n\n";
@@ -471,6 +660,30 @@ bool CodeGen::Run() {
         map += F("\nX86_FUNC(__imp__%s) { x86_trap(ctx, 0x%Xu, \"not in this image\"); }\n", FuncName(f).c_str(), f);
         map += F("X86_WEAK_ALIAS(%s, __imp__%s)\n", FuncName(f).c_str(), FuncName(f).c_str());
     }
+    if (sums_on_ && an_.cfg.call_summaries) {
+        // a host function of the name of a summarised function would break the callers that trust its summary: the
+        // recompiler only knows those named in native_sources, so the image checks at startup that each summarised
+        // name is still bound to its body
+        map += "\n// summarised functions: their name must be their recompiled body (no host override, see native_sources)\n";
+        std::string decl, table;
+        for (auto& [va, s] : sums_.All())
+            if (!s.fixed) {
+                decl += F("X86_EXTERN_FUNC(__imp__%s);\n", FuncName(va).c_str());
+                table += F("\t{%s, __imp__%s, 0x%Xu},\n", FuncName(va).c_str(), FuncName(va).c_str(), va);
+            }
+        map += decl;
+        map += "static const struct {\n\tX86Func* name;\n\tX86Func* body;\n\tuint32_t va;\n} x86_summarised[] = {\n" + table + "};\n";
+        // the name goes through an empty asm: clang takes two declared functions for distinct and folds the compare
+        map += "__attribute__((constructor)) static void x86_check_summarised() {\n"
+               "\tfor (auto& f : x86_summarised) {\n"
+               "\t\tX86Func* name = f.name;\n"
+               "\t\t__asm__(\"\" : \"+r\"(name));\n"
+               "\t\tif (name != f.body) {\n"
+               "\t\t\tstd::fprintf(stderr, \"sub_%08X is replaced by a host function but was summarised: add its source folder to native_sources and recompile\\n\", f.va);\n"
+               "\t\t\tstd::abort();\n"
+               "\t\t}\n\t}\n}\n";
+        map = "#include <cstdio>\n#include <cstdlib>\n" + map;
+    }
     WriteIfChanged(out_ / "x86_func_mapping.cpp", map);
 
     // the game code DLL exports its tables and each recompiled body (one name a function: PE allows 65535); the
@@ -494,13 +707,29 @@ bool CodeGen::Run() {
     }
 
     std::string stats = F("functions %zu\ninstructions %zu\n", funcs.size(), insn_count_);
+    if (!an_.cfg.icall_targets.empty()) stats += F("guarded indirect call sites %zu\n", guarded_calls_);
+    if (an_.cfg.inline_leaf) stats += F("inlined exact leaf calls %zu\n", inline_leaf_calls_);
     if (an_.cfg.x87_static_stack) {
         stats += F("x87 functions %zu, static stack %zu\n", x87_funcs_, x87_static_funcs_);
         for (auto& [why, n] : x87_fallback_) stats += F("x87 dynamic (%s) %zu\n", why.c_str(), n);
         for (uint32_t f : x87_fallback_funcs_) stats += F("x87 dynamic %s\n", FuncName(f).c_str());
     }
+    if (sums_on_) {
+        stats += sums_.Stats();
+        if (an_.cfg.call_summaries)
+            stats += F("summarised call sites %zu, x87 syncs left out %zu\n", sync_calls_, sync_x87_skipped_);
+    }
     for (auto& [k, v] : unimpl_) stats += F("unimplemented %s %zu\n", k.c_str(), v);
     WriteIfChanged(out_ / "x86_recomp_stats.txt", stats);
+    if (sums_on_) {
+        // one line a function: va reads writes must flags esp (or -), fixed functions left out
+        std::string t;
+        for (auto& [va, s] : sums_.All())
+            if (!s.fixed)
+                t += F("%08X %07X %07X %07X %X %s %s\n", va, s.reads, s.writes, s.must, s.flags,
+                       s.esp_known ? std::to_string(s.esp).c_str() : "-", s.ret >= 0 ? std::to_string(s.ret).c_str() : "-");
+        WriteIfChanged(out_ / "x86_recomp_summaries.txt", t);
+    }
     std::fprintf(stderr, "%s", stats.c_str());
     return true;
 }

@@ -1,6 +1,7 @@
 #!/bin/bash
 # build.sh <gen dir> <runtime dir (holding cpu/)> <out dir> <x86|a64> [extra flags...]: the fuzzer over one generated tree
-# env: GEN_FLAGS (default -O2 -fno-strict-aliasing -ffp-contract=off), JOBS
+# env: GEN_FLAGS (default -O2 -fno-strict-aliasing -ffp-contract=off), JOBS, SUMS (x86_recomp_summaries.txt of the
+#   candidate: the recorder honours them, give the same file to both builds)
 set -e
 GEN=$(realpath "$1"); RT=$(realpath "$2"); OUT=$3; ARCH=$4; shift 4; EXTRA="$*"
 F=$(cd "$(dirname "$0")" && pwd)
@@ -10,7 +11,7 @@ case $ARCH in
     a64) CXX="clang++ --target=aarch64-linux-gnu -mcpu=cortex-a57"; LD="clang++ --target=aarch64-linux-gnu -static -fuse-ld=bfd" ;;
 esac
 FLAGS="-std=gnu++20 ${GEN_FLAGS:--O2 -fno-strict-aliasing -ffp-contract=off} -w -g0 $EXTRA -I$RT -I$GEN -I$F"
-python3 "$F/gen_stubs.py" "$GEN" "$OUT/stubs.cpp"
+python3 "$F/gen_stubs.py" "$GEN" "$OUT/stubs.cpp" "${SUMS:-}"
 for f in "$GEN"/x86_recomp.*.cpp; do
     b=$(basename "$f" .cpp)
     { echo '#include "x86_recomp_shared.h"'; echo '#undef X86_WEAK_ALIAS'; echo '#define X86_WEAK_ALIAS(name, impl)';

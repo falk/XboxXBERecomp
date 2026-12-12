@@ -41,6 +41,7 @@ struct Effect {
     int sti = -1;         // highest explicit st(i) operand
     int dst = -1;         // st(i) of the first operand when it is a register
     int vis = 0;
+    bool memory = false;
     ZydisMnemonic m = ZYDIS_MNEMONIC_INVALID;
 };
 
@@ -57,6 +58,7 @@ Effect X87Effect(const ZydisDecodedInstruction& in, const ZydisDecodedOperand* o
     e.fpu = true;
     e.m = in.mnemonic;
     e.vis = in.operand_count_visible;
+    e.memory = mem;
     if (in.operand_count_visible && ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value >= ZYDIS_REGISTER_ST0 &&
         ops[0].reg.value <= ZYDIS_REGISTER_ST7)
         e.dst = int(ops[0].reg.value - ZYDIS_REGISTER_ST0);
@@ -143,8 +145,12 @@ uint16_t Written(const Effect& e, int in, int out) {
         case ZYDIS_MNEMONIC_FDIV: case ZYDIS_MNEMONIC_FIDIV: case ZYDIS_MNEMONIC_FDIVR: case ZYDIS_MNEMONIC_FIDIVR:
         case ZYDIS_MNEMONIC_FADDP: case ZYDIS_MNEMONIC_FSUBP: case ZYDIS_MNEMONIC_FSUBRP: case ZYDIS_MNEMONIC_FMULP:
         case ZYDIS_MNEMONIC_FDIVP: case ZYDIS_MNEMONIC_FDIVRP:
-            // the memory form and "op st0, st(i)" write st0, "op st(i), st0" st(i), the bare form st1
-            return e.dst >= 0 && e.vis >= 2 ? bit(e.dst, in) : Touched(e, in, out);
+            // Match EmitX87's destination selection exactly: memory forms
+            // write only st0; explicit register forms write their first
+            // operand; the bare form writes st1 before a possible pop.
+            if (e.memory) return bit(0, in);
+            if (e.dst >= 0 && e.vis >= 2) return bit(e.dst, in);
+            return bit(1, in);
         case ZYDIS_MNEMONIC_FXCH: return uint16_t(bit(0, in) | bit(e.sti >= 0 ? e.sti : 1, in));
         case ZYDIS_MNEMONIC_FCHS: case ZYDIS_MNEMONIC_FABS: case ZYDIS_MNEMONIC_FSQRT: case ZYDIS_MNEMONIC_FSIN:
         case ZYDIS_MNEMONIC_FCOS: case ZYDIS_MNEMONIC_F2XM1: case ZYDIS_MNEMONIC_FSCALE: case ZYDIS_MNEMONIC_FRNDINT:
@@ -235,6 +241,8 @@ bool CodeGen::X87Plan(const std::vector<uint32_t>& body, std::string& why) {
             case Flow::Call:
             case Flow::CallIndirect:
                 n.sync = !(info->flow == Flow::Call && info->target == next);  // call $+5 only pushes eip
+                // a summarised callee that never touches the x87 state keeps the locals as they are
+                if (info->flow == Flow::Call && an_.functions.count(info->target) && !CallTouchesX87(info->target)) n.sync = false;
                 edge(next);
                 break;
             case Flow::Jcc:

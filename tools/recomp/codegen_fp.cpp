@@ -364,6 +364,14 @@ bool CodeGen::EmitSse(uint32_t va, const ZydisDecodedInstruction& in, const Zydi
         }
     }
     switch (m) {
+        case ZYDIS_MNEMONIC_MOVD:
+            if (d >= 0)
+                emit(F("%s = (x86_v4u){(uint32_t)(%s), 0u, 0u, 0u};", D.c_str(), Read(ops[1], "ea").c_str()));
+            else if (s >= 0)
+                emit(Write(ops[0], "ea", F("%s[0]", X(s).c_str())));
+            else
+                return false;  // MMX form is handled by EmitMmx.
+            return true;
         case ZYDIS_MNEMONIC_MOVAPS:
         case ZYDIS_MNEMONIC_MOVUPS:
         case ZYDIS_MNEMONIC_MOVNTPS:
