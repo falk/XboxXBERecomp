@@ -12,9 +12,13 @@ struct LiveSignature {
     std::string name;
     std::vector<std::string> regs;
 
-    std::string List(const std::string& prefix) const {
+    uint32_t cleanup = 0;  // Nonzero when every return has a proven ESP delta.
+    uint32_t mask = 0;
+
+    std::string List(const std::string& prefix, bool results = false) const {
         std::string s;
-        for (auto& r : regs) s += (s.empty() ? "" : ", ") + prefix + r;
+        for (auto& r : regs)
+            if (!results || !cleanup || r != "esp") s += (s.empty() ? "" : ", ") + prefix + r;
         return s;
     }
 
@@ -24,13 +28,16 @@ struct LiveSignature {
     }
 
     std::string Header() const {
-        return "struct Ret_" + name + " { uint32_t " + List("") + "; }; " + Declaration() + ";\n";
+        return "struct Ret_" + name + " { uint32_t " + List("", true) + "; }; " + Declaration() + ";\n";
     }
 
     std::string Wrapper() const {
         std::string s = "X86_FUNC(__imp__" + name + ") {\n auto result = live_" + name +
                         "(ctx, base, " + List("ctx.") + "); ";
-        for (auto& r : regs) s += "ctx." + r + " = result." + r + "; ";
+        for (auto& r : regs) {
+            if (cleanup && r == "esp") s += "ctx.esp += " + std::to_string(cleanup) + "u; ";
+            else s += "ctx." + r + " = result." + r + "; ";
+        }
         return s + "\n}\n";
     }
 
@@ -45,7 +52,11 @@ struct LiveSignature {
             args += ", " + std::string(p == std::string::npos ? "ctx." : "x86_") + r;
             if (p != std::string::npos) save.erase(p, store.size());
             p = load.find(reload);
-            if (p != std::string::npos)
+            // Direct private calls always have a promoted ESP and synchronize
+            // it in both directions. Keep the actual guest CALL store.
+            if (cleanup && r == "esp")
+                load.replace(p, reload.size(), "x86_esp += " + std::to_string(cleanup) + "u; ");
+            else if (p != std::string::npos)
                 load.replace(p, reload.size(), "x86_" + r + " = result." + r + "; ");
             else
                 commit += "ctx." + r + " = result." + r + "; ";

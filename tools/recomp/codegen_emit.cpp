@@ -132,6 +132,39 @@ static std::string FoldDisp(const std::string& body) {
     return out;
 }
 
+// Prove a single ESP result on the decoded graph. Reject calls, external
+// transfers, implicit stack mutations, partial SP writes and conflicting RETs.
+// No assumption about guest memory aliasing or callee-saved registers.
+static uint32_t LeafCleanup(const Analysis& an, const std::vector<uint32_t>& body) {
+    std::set<uint32_t> local(body.begin(), body.end());
+    uint32_t cleanup = 0;
+    for (auto va : body) {
+        const auto* insn = an.InsnAt(va);
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!insn || !an.Decode(va, in, ops)) return 0;
+        if (insn->flow == Flow::Ret && in.mnemonic == ZYDIS_MNEMONIC_RET) {
+            uint32_t delta = 4;
+            if (in.operand_count_visible) {
+                if (in.operand_count_visible != 1 || ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+                delta += uint32_t(ops[0].imm.value.u);
+            }
+            if (cleanup && delta != cleanup) return 0;
+            cleanup = delta;
+            continue;
+        }
+        if (insn->flow != Flow::Normal && insn->flow != Flow::Jmp && insn->flow != Flow::Jcc) return 0;
+        if (insn->flow != Flow::Normal && !local.count(insn->target)) return 0;
+        if (insn->flow != Flow::Jmp && !local.count(va + in.length)) return 0;
+        for (unsigned i = 0; i < in.operand_count; ++i) {
+            const auto& op = ops[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                (op.reg.value == ZYDIS_REGISTER_ESP || op.reg.value == ZYDIS_REGISTER_SP)) return 0;
+        }
+    }
+    return cleanup;
+}
+
 // With call summaries (sum given), a direct call writes back only the registers its callee may read (or may leave as
 // they were on some path) and reloads those and the ones it may change; a tail call leaves out the registers its
 // target always sets without reading.
@@ -211,8 +244,8 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
         abi = &plan->entries.at(entry);
         std::string stores;
         for (auto& p : pieces)
-            if (!(p.bit & 0x17u)) stores += p.save;  // exclude ESP, EAX, ECX, EDX
-        finish = stores + "return {" + abi->List("x86_") + "};";
+            if (!(p.bit & abi->mask)) stores += p.save;
+        finish = stores + "return {" + abi->List("x86_", true) + "};";
     }
     // registers to locals
     std::string s;
@@ -457,8 +490,19 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             if (body_set_.count(va)) ordinary = false;
         if (ordinary) {
             LiveSignature sig{FuncName(entry), {}};
-            for (auto r : {"esp", "eax", "ecx", "edx"})
-                if (prologue.find(F("uint32_t x86_%s = ctx.%s;", r, r)) != std::string::npos) sig.regs.emplace_back(r);
+            // A helper that can reload ESP from the context invalidates the
+            // proof even if the original guest instruction did not write ESP.
+            if (an_.cfg.live_stack && body_.find("x86_esp = ctx.") == std::string::npos)
+                sig.cleanup = LeafCleanup(an_, body);
+            for (unsigned i : {4u, 0u, 1u, 2u, 6u, 7u, 3u, 5u}) {
+                if (i > 2 && i != 4 && !an_.cfg.live_extended) continue;
+                if (sig.regs.size() == (sig.cleanup ? 5u : 4u)) break;
+                auto r = kGprs[i];
+                if (prologue.find(F("uint32_t x86_%s = ctx.%s;", r, r)) == std::string::npos) continue;
+                sig.mask |= 1u << i;
+                sig.regs.emplace_back(r);
+            }
+            if (sig.regs.size() == 1) sig.cleanup = 0;
             if (!sig.regs.empty() && sig.regs.front() == "esp") live_->entries.emplace(entry, std::move(sig));
         }
     }
@@ -479,7 +523,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if (resumable)
         out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume_in(ctx, base, r, x86_frame);\n\t}\n";
     else if (seh) out += "\t} catch (const X86Resume& r) {\n\t\tif (r.esp >= x86_frame) throw;\n\t\tx86_resume(ctx, base, r);\n\t}\n";
-    if (abi) out += " return {" + abi->List("ctx.") + "};\n";
+    if (abi) out += " return {" + abi->List("ctx.", true) + "};\n";
     out += "}\n";
     if (abi) out += abi->Wrapper();
     if (an_.cfg.trace.count(entry))

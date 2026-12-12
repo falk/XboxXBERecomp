@@ -105,14 +105,43 @@ with tempfile.TemporaryDirectory() as tmp:
     manifest = root / "aliases"
     subprocess.run([*check, base, "--output", manifest], check=True)
     for summaries in ("true", "false"):
-        live = build(
-            root, summaries, f'live_gprs = "aliases"\ncall_summaries = {summaries}'
-        )
-        subprocess.run([*check, base, "--verify", live], check=True)
-        assert subprocess.check_output([live]) == subprocess.check_output([base])
-        assert subprocess.check_output(["nm", live]).count(b" live_sub_") == 2
+        for extended, stack in ((False, False), (True, False), (False, True), (True, True)):
+            name = summaries + str(int(extended)) + str(int(stack))
+            live = build(root, name, f"""live_gprs = "aliases"
+call_summaries = {summaries}
+live_extended = {str(extended).lower()}
+live_stack = {str(stack).lower()}""")
+            subprocess.run([*check, base, "--verify", live], check=True)
+            assert subprocess.check_output([live]) == subprocess.check_output([base])
+            assert subprocess.check_output(["nm", live]).count(b" live_sub_") == 2
+            src = next((root / name).glob("x86_recomp.hot.*.cpp")).read_text()
+            leaf = src.split("struct Ret_sub_00011000 {")[1].split("}")[0]
+            nested = src.split("struct Ret_sub_00011006 {")[1].split("}")[0]
+            assert ("esp" not in leaf) == stack
+            assert "esp" in nested
+            assert ("ebx" in nested) == extended
+    # Change just the six-byte leaf. Exercise a nonzero immediate, a partial
+    # SP write, an implicit push/pop and two paths with different RET sizes.
+    image = root / "fixture.xbe"
+    data = bytearray(image.read_bytes())
+    for code, cleanup in [
+        ("40 c2 08 00 90 90", 12),
+        ("66 44 40 c3 90 90", 0),
+        ("53 5b 40 c3 90 90", 0),
+        ("e3 01 c3 c2 08 00", 0),
+    ]:
+        data[4096:4102] = bytes.fromhex(code)
+        image.write_bytes(data)
+        subprocess.run([args.tool, root / "true11.toml"], check=True, capture_output=True)
+        src = "".join(f.read_text() for f in (root / "true11").glob("x86_recomp.hot.*.cpp"))
+        leaf = src.split("struct Ret_sub_00011000 {")[1].split("}")[0]
+        if cleanup:
+            assert "esp" not in leaf and f"ctx.esp += {cleanup}u;" in src
+            assert f"x86_esp += {cleanup}u;" in src
+        else:
+            assert "esp" in leaf
     for bad in ("", "zzzzzzzz", "00011000\n00011000"):
         manifest.write_text(bad)
-        result = subprocess.run([args.tool, root / "true.toml"], capture_output=True)
+        result = subprocess.run([args.tool, root / "true11.toml"], capture_output=True)
         assert result.returncode and b"live_gprs" in result.stderr
-print("live_gprs passed 512 full-state comparisons")
+print("live_gprs passed 2048 full-state comparisons")

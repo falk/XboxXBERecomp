@@ -156,6 +156,8 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         }
     }
     if (auto v = t["xbe"]["call_summaries"].value<bool>()) cfg.call_summaries = *v;
+    if (auto v = t["xbe"]["live_extended"].value<bool>()) cfg.live_extended = *v;
+    if (auto v = t["xbe"]["live_stack"].value<bool>()) cfg.live_stack = *v;
     if (auto node = t["xbe"]["live_gprs"]) {
         auto file = node.value<std::string>();
         std::ifstream input;
@@ -199,6 +201,10 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             }
             cfg.summary_exceptions.insert(uint32_t(*value));
         }
+    }
+    if ((cfg.live_extended || cfg.live_stack) && cfg.live_gprs.empty()) {
+        std::fprintf(stderr, "live_extended and live_stack require live_gprs\n");
+        return false;
     }
     if (auto keep = t["xbe"]["call_keep_gprs"]) {
         if (auto v = keep.value<bool>()) cfg.call_keep_gprs = *v;

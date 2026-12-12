@@ -49,6 +49,7 @@ struct Config {
     bool icall_profile = false;    // diagnostic per-site/target counts; requires icall_cache
     std::map<uint32_t, uint32_t> icall_targets;  // guarded direct-call target, keyed by guest CALL instruction
     std::vector<uint32_t> hot_functions;  // emitted together, in this order, in x86_recomp.hot.cpp
+    bool live_extended = false, live_stack = false;
     std::set<uint32_t> live_gprs;  // verified weak aliases from the baseline link
     bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
     bool inline_leaf = false;     // inline exact ret / GPR mov+ret leaves at direct and guarded calls
