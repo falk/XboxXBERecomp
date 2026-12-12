@@ -18,6 +18,8 @@ target_link_libraries(xbe_recomp PRIVATE Zydis tomlplusplus::tomlplusplus)
 include(CTest)
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME switch_samples COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_switch_samples.py)
     add_test(NAME live_gprs COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_live_gprs.py
         --tool $<TARGET_FILE:xbe_recomp> --cxx ${CMAKE_CXX_COMPILER})

@@ -7,19 +7,21 @@ import re
 import subprocess
 
 
-def measure(elf, hot, prefix):
+def measure(elf, hot, prefix, compare_abi=False):
     text = subprocess.check_output([prefix + "nm", "-S", elf], text=True)
     symbols = {name: (int(addr, 16), int(size, 16))
                for addr, size, name in re.findall(
                    r"^(\w+) (\w+) [tTW] (\w+)$", text, re.M)}
     private = {name[5:] for name in symbols if name.startswith("live_sub_")}
-    if not private or not private <= hot:
+    if (not private and not compare_abi) or not private <= hot:
         raise ValueError(f"{elf}: incomplete hot list or missing private entries")
     for name in private:
         if name not in symbols or symbols[name] != symbols.get("__imp__" + name):
             raise ValueError(f"{elf}: check binding of {name}")
     public = {name for name in hot if name in symbols and
               symbols[name] == symbols.get("__imp__" + name)}
+    if not public:
+        raise ValueError(f"{elf}: no matching translated bodies")
     bodies = {symbols["live_" + n if n in private else n] for n in public}
     wrappers = {symbols[n] for n in private}
     starts = {a: (a + size, group) for group, ranges in
@@ -43,6 +45,8 @@ def measure(elf, hot, prefix):
             op = fields[2].strip()
             counts = totals[group]
             counts["instructions"] += 1
+            if op in ("bl", "blr"):
+                counts["calls"] += 1
             if op.startswith(("ld", "st")):
                 counts["sp_or_x29" if "[sp" in line or "[x29" in line else "other_memory"] += 1
         if proc.wait() or starts:
@@ -56,12 +60,14 @@ if __name__ == "__main__":
     parser.add_argument("baseline")
     parser.add_argument("candidate")
     parser.add_argument("--prefix", default="aarch64-none-elf-")
+    parser.add_argument("--compare-abi", action="store_true",
+                        help="include conventional builds and allow different private entry sets")
     args = parser.parse_args()
     hot = {"sub_" + n.upper() for n in re.findall(
         r"^([0-9a-fA-F]{8})\b", args.hot.read_text(), re.M)}
-    before, base = measure(args.baseline, hot, args.prefix)
-    after, opt = measure(args.candidate, hot, args.prefix)
-    if before != after:
+    before, base = measure(args.baseline, hot, args.prefix, args.compare_abi)
+    after, opt = measure(args.candidate, hot, args.prefix, args.compare_abi)
+    if before[0] != after[0] or (not args.compare_abi and before[1] != after[1]):
         parser.error("linked target sets differ")
     print(json.dumps(dict(bodies=len(before[0]), private=len(before[1]),
-                          baseline=base, candidate=opt), indent=2))
+                          candidate_private=len(after[1]), baseline=base, candidate=opt), indent=2))
