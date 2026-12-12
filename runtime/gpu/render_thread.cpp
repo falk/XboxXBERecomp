@@ -133,7 +133,7 @@ public:
         Use(s.zs.header);
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
-        g_perf_capture_ns += Ns(t);
+        capture_ns_ += Ns(t);
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
@@ -153,7 +153,7 @@ public:
         Use(s.rt.header);
         Use(s.zs.header);
         if (flags & kClearTarget) Written(s.rt);
-        g_perf_capture_ns += Ns(t);
+        capture_ns_ += Ns(t);
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
@@ -171,7 +171,7 @@ public:
         Use(src.header);
         Use(dst.header);
         Written(dst);
-        g_perf_capture_ns += Ns(t);
+        capture_ns_ += Ns(t);
     }
 
     void Present(const Surface& front) override {
@@ -182,7 +182,9 @@ public:
         cur_->cmds.push_back(c);
         Use(front.header);
         uint64_t id = Submit();
-        g_perf_capture_ns += Ns(t);
+        // the frame's capture time goes out once, not as an atomic add per draw
+        g_perf_capture_ns.fetch_add(capture_ns_ + Ns(t), std::memory_order_relaxed);
+        capture_ns_ = 0;
         // the title records one frame while the one before it draws
         Wait(last_present_, WaitFor::Frame, nullptr);
         last_present_ = id;
@@ -469,6 +471,7 @@ private:
     std::unordered_set<uint32_t> written_;  // surfaces drawn since their last read-back, by data address
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind
     uint64_t next_id_ = 0, last_present_ = 0;
+    uint64_t capture_ns_ = 0;  // this frame's recording time so far, published to g_perf_capture_ns at Present
 
     // the render thread
     State state_;
