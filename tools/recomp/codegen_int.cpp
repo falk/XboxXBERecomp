@@ -549,11 +549,21 @@ bool CodeGen::EmitString(uint32_t va, const ZydisDecodedInstruction& in, const Z
                              "zf = r == 0; sf = (uint32_t)(r >> %u) & 1; pf = X86_PARITY(r);",
                              T.c_str(), T.c_str(), w * 8 - 1, w * 8 - 1);
     std::string s;
+    bool inl = an_.cfg.rep_inline;  // on the register locals, no context sync (x86_ops.h)
+    bool value = an_.cfg.rep_value || an_.cfg.rep_value_functions.count(entry_);
     if (!std::strcmp(kind, "movs")) {
-        if (rep) s = F("x86_rep_movs(ctx, base, %u);", w);
+        bool small = an_.cfg.rep_small || an_.cfg.rep_small_functions.count(entry_);
+        if (rep && inl && value)
+            s = F("auto rep = %s(base, ctx.edi, ctx.esi, ctx.ecx, ctx.df, %u); ctx.edi = rep.edi; ctx.esi = rep.esi; ctx.ecx = 0;",
+                  small ? "x86_rep_movsv_small" : "x86_rep_movsv", w);
+        else if (rep && inl) s = F("%s(base, ctx.edi, ctx.esi, ctx.ecx, ctx.df, %u);",
+                                 small ? "x86_rep_movsl_small" : "x86_rep_movsl", w);
+        else if (rep) s = F("x86_rep_movs(ctx, base, %u);", w);
         else s = F("%s %s(ctx.edi) = %s(ctx.esi); ctx.esi += d; ctx.edi += d;", step.c_str(), M.c_str(), M.c_str());
     } else if (!std::strcmp(kind, "stos")) {
-        if (rep) s = F("x86_rep_stos(ctx, base, %u);", w);
+        if (rep && inl && value) s = F("ctx.edi = x86_rep_stosv(base, ctx.edi, ctx.ecx, ctx.eax, ctx.df, %u); ctx.ecx = 0;", w);
+        else if (rep && inl) s = F("x86_rep_stosl(base, ctx.edi, ctx.ecx, ctx.eax, ctx.df, %u);", w);
+        else if (rep) s = F("x86_rep_stos(ctx, base, %u);", w);
         else s = F("%s %s(ctx.edi) = (%s)ctx.eax; ctx.edi += d;", step.c_str(), M.c_str(), T.c_str());
     } else if (!std::strcmp(kind, "lods")) {
         std::string wr = w == 1 ? "ctx.eax = (ctx.eax & 0xFFFFFF00u) | v;" : w == 2 ? "ctx.eax = (ctx.eax & 0xFFFF0000u) | v;" : "ctx.eax = v;";

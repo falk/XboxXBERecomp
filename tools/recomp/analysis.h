@@ -25,6 +25,8 @@ struct Hook {
 struct Config {
     std::string xbe_path;
     uint32_t title = 0, entry = 0;  // the image xbe_symbols wrote the config for, 0 = unchecked
+    std::set<uint32_t> setjmp_entries;
+    std::multimap<uint32_t, std::string> inlines;  // read-only prefetch statements
     std::set<uint32_t> trace;       // functions whose calls and results are logged
     std::string out_dir;
     std::string library;  // the game code DLL, named in the generated exports.def
@@ -45,6 +47,28 @@ struct Config {
     bool pointer_seeds = true;
     bool x87_static_stack = true;  // st(i) as locals where the stack depth is static (codegen_x87.cpp)
     double x87_static_ratio = 2;   // ...in functions with at least this many x87 instructions per call (0: all)
+    bool disp_fold = false;        // [reg + small displacement] addressed in 64 bits (no wrap at 4 GB), see codegen_emit.cpp
+    bool icall_cache = false;      // indirect calls and jumps through a cache word of their own (x86_icall_site)
+    bool icall_profile = false;    // diagnostic per-site/target counts; requires icall_cache
+    std::map<uint32_t, uint32_t> icall_targets;  // guarded direct-call target, keyed by guest CALL instruction
+    std::vector<uint32_t> hot_functions;  // emitted together, in this order, in x86_recomp.hot.cpp
+    bool live_extended = false, live_stack = false;
+    std::map<uint32_t, std::set<uint32_t>> live_inline_edges;
+    std::set<uint32_t> live_gprs;  // verified weak aliases from the baseline link
+    bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
+    bool inline_leaf = false;     // inline exact ret / GPR mov+ret leaves at direct and guarded calls
+    std::set<uint32_t> summary_exceptions;  // explicitly force full synchronization for these function entries
+    bool call_keep_gprs = false;   // keep proven-preserved GPR locals across direct calls (requires call_summaries)
+    std::set<uint32_t> call_keep_gpr_functions;  // alternatively enable that policy only in these callers
+    bool flag_liveness = false;    // flags loaded at entry and saved for a tail call only where read (summary.cpp)
+    bool rep_inline = false;       // rep movs/stos on the function's register locals, no context sync
+    bool rep_small = false;        // short element-copy lowering when the C++ compiler proves a count <= 16
+    std::set<uint32_t> rep_small_functions;  // alternatively enable only in these caller functions
+    bool rep_value = false;        // value-return REP helpers avoid address-taken caller register locals
+    std::set<uint32_t> rep_value_functions;
+    std::vector<std::string> native_sources;  // folders of host sources: every sub_XXXXXXXX named there may be replaced
+    bool native_source_comments = true; // opt out to scan program text rather than names in comments
+    std::set<uint32_t> native;     // ...the functions found there (main.cpp)
     std::multimap<uint32_t, Hook> hooks;
     std::map<uint32_t, uint32_t> function_ends;          // declared entries, exclusive decode limit or 0
     std::map<uint32_t, std::vector<uint32_t>> switches;  // indirect jmp to its targets
@@ -88,6 +112,7 @@ public:
     std::set<uint32_t> functions;
     std::unordered_map<uint32_t, JumpTable> jump_tables;  // keyed by jmp address
     std::unordered_map<uint32_t, Insn> insns_;
+    std::set<uint32_t> setjmp_calls;
     std::set<uint32_t> continuations;  // where C++ catch blocks resume, reached by the CRT's jmp eax
 
     // body of a function: instruction addresses reachable without entering other entries
@@ -101,6 +126,7 @@ private:
     bool PlausibleEntry(uint32_t va) const;
     void Adopt(const std::vector<uint32_t>& calls, bool trusted);
     void GapFill();
+    void SetjmpContinuations();
     void EhContinuations();
     void MakeFunction(uint32_t va);
     bool ReadTable(uint32_t jmp_va, const ZydisDecodedOperand& mem, JumpTable& jt);

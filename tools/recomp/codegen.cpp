@@ -24,6 +24,15 @@ std::string CodeGen::FuncName(uint32_t va) const {
     return it != named_.end() ? "sub_" + it->second : Fmt("sub_%08X", va);
 }
 
+// an indirect call or jump of a target only known at run time; with icall_cache through the site's own word of the
+// partition's x86_icache array
+std::string CodeGen::IcallSite(const std::string& target, uint32_t pc) {
+    if (!an_.cfg.icall_cache) return "x86_icall_fast(ctx, base, " + target + ")";
+    if (an_.cfg.icall_profile)
+        return Fmt("x86_icall_site_profile(ctx, base, %s, &x86_icache[%zu], 0x%Xu)", target.c_str(), icache_n_++, pc);
+    return Fmt("x86_icall_site(ctx, base, %s, &x86_icache[%zu])", target.c_str(), icache_n_++);
+}
+
 std::string CodeGen::CType(unsigned bits, bool s) const {
     switch (bits) {
         case 8: return s ? "int8_t" : "uint8_t";
@@ -162,8 +171,63 @@ std::string CodeGen::Target(uint32_t t) {
         return Fmt("goto loc_%08X;", t);
     }
     // a tail call: the static x87 stack goes back to ctx first
-    if (an_.functions.count(t)) return Fmt("{ X86_SAVE_FLAGS(); %s%s(ctx, base); return; }", X87Out().c_str(), FuncName(t).c_str());
+    if (an_.functions.count(t))
+        return Fmt("{ %s%s%s(ctx, base); return; }", SaveFlags(t).c_str(), X87Out().c_str(), FuncName(t).c_str());
     return Fmt("{ X86_SAVE_FLAGS(); %sx86_icall_fast(ctx, base, 0x%Xu); return; }", X87Out().c_str(), t);
+}
+
+const Summary* CodeGen::CallSummary(uint32_t t) const {
+    if (!sums_on_ || !an_.cfg.call_summaries) return nullptr;
+    const Summary* s = sums_.Find(t);
+    return s && !s->fixed ? s : nullptr;
+}
+
+bool CodeGen::CallTouchesX87(uint32_t t) const {
+    const Summary* s = CallSummary(t);
+    return !s || ((s->reads | s->writes) & Summary::kX87);
+}
+
+std::string CodeGen::InlineLeaf(uint32_t target) {
+    // Reuse the summary exclusion boundary: host replacements, hooks, traces,
+    // SEH, continuations and explicit exceptions must keep their actual call.
+    if (!an_.cfg.inline_leaf || !CallSummary(target)) return "";
+    auto body = an_.Body(target);
+    if (body.empty() || body.size() > 2 || body.front() != target) return "";
+    ZydisDecodedInstruction ret;
+    ZydisDecodedOperand rops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!an_.Decode(body.back(), ret, rops) || ret.mnemonic != ZYDIS_MNEMONIC_RET) return "";
+    uint32_t cleanup = 4;
+    if (ret.operand_count_visible) {
+        if (ret.operand_count_visible != 1 || rops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return "";
+        cleanup += uint32_t(rops[0].imm.value.u);
+    }
+    std::string code;
+    if (body.size() == 2) {
+        ZydisDecodedInstruction mov;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!an_.Decode(target, mov, ops) || mov.mnemonic != ZYDIS_MNEMONIC_MOV ||
+            mov.operand_count_visible != 2 || target + mov.length != body.back() ||
+            ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size != 32 ||
+            !Reg32Name(ops[0].reg.value) || ops[0].reg.value == ZYDIS_REGISTER_ESP) return "";
+        if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (ops[1].size != 32 || !Reg32Name(ops[1].reg.value)) return "";
+        } else if (ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || ops[1].size != 32) return "";
+        code = Write(ops[0], "", Read(ops[1], "")) + " ";
+    }
+    ++inline_leaf_calls_;
+    return code + Fmt("ctx.esp += %uu;", cleanup);
+}
+
+// flags go to ctx only for a tail call (a call keeps them in the caller's locals); with flag liveness only those the
+// target may read before writing
+std::string CodeGen::SaveFlags(uint32_t t) const {
+    const Summary* s = sums_on_ && an_.cfg.flag_liveness ? sums_.Find(t) : nullptr;
+    if (!s || s->fixed || s->flags == Summary::kFlags) return "X86_SAVE_FLAGS(); ";
+    static const char* const names[5] = {"cf", "zf", "sf", "of", "pf"};
+    std::string r;
+    for (int i = 0; i < 5; i++)
+        if (s->flags & (1u << i)) r += Fmt("ctx.%s = %s; ", names[i], names[i]);
+    return r;
 }
 
 std::string CodeGen::Cond(ZydisMnemonic m) {
@@ -252,6 +316,7 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
     std::string xout = X87Out();
     switch (m) {
         case ZYDIS_MNEMONIC_CALL: {
+            bool x87_sync = true;
             if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 uint32_t t = uint32_t(next + ops[0].imm.value.s);
                 if (t == next) {  // call $+5 only pushes eip
@@ -259,7 +324,12 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                     pending_.valid = false;
                     return;
                 } else if (an_.functions.count(t)) {
-                    Line(Fmt("\t%sX86_PUSH32(0x%Xu); %s(ctx, base);", xout.c_str(), next, FuncName(t).c_str()));
+                    // a callee that never touches the x87 state needs no static stack in ctx
+                    x87_sync = CallTouchesX87(t);
+                    if (!x87_sync && x87_static_) sync_x87_skipped_++;
+                    std::string leaf = InlineLeaf(t);
+                    if (!leaf.empty()) Line(Fmt("\tX86_PUSH32(0x%Xu); %s", next, leaf.c_str()));
+                    else Line(Fmt("\t%sX86_PUSH32(0x%Xu); %s(ctx, base);", x87_sync ? xout.c_str() : "", next, FuncName(t).c_str()));
                 } else {
                     Line(Fmt("\t%sX86_PUSH32(0x%Xu); x86_icall_fast(ctx, base, 0x%Xu);", xout.c_str(), next, t));
                 }
@@ -272,10 +342,20 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 Line(Fmt("\t%sX86_PUSH32(0x%Xu); x86_kernel(ctx, base, %u);", xout.c_str(), next, ord & 0x7FFFFFFF));
             } else {
                 std::string ea = ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? AddrExpr(ops[0]) : "";
-                Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); x86_icall_fast(ctx, base, t); }", Read(ops[0], ea).c_str(),
-                         xout.c_str(), next));
+                if (auto hint = an_.cfg.icall_targets.find(va); hint != an_.cfg.icall_targets.end()) {
+                    std::string record = an_.cfg.icall_profile ? Fmt("x86_icall_profile_record(0x%Xu, t); ", va) : "";
+                    std::string leaf = InlineLeaf(hint->second);
+                    std::string invoke = leaf.empty() ? FuncName(hint->second) + "(ctx, base);" : leaf;
+                    Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); if (t == 0x%Xu) [[likely]] { %sctx.last_icall = t; %s } else { %s; } }",
+                             Read(ops[0], ea).c_str(), xout.c_str(), next, hint->second, record.c_str(),
+                             invoke.c_str(), IcallSite("t", va).c_str()));
+                    ++guarded_calls_;
+                } else {
+                    Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); %s; }", Read(ops[0], ea).c_str(), xout.c_str(), next,
+                             IcallSite("t", va).c_str()));
+                }
             }
-            if (x87_static_) Line("\t" + X87In(x87_.at(va).out));
+            if (x87_static_ && x87_sync) Line("\t" + X87In(x87_.at(va).out));
             pending_.valid = false;
             return;
         }
@@ -306,8 +386,8 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                     an_.img.Read32(uint32_t(ops[0].mem.disp.value), ord);
                     Line(Fmt("\t%sx86_kernel(ctx, base, %u); return;", xout.c_str(), ord & 0x7FFFFFFF));
                 } else {
-                    Line(Fmt("\t{ uint32_t t = %s; X86_SAVE_FLAGS(); %sx86_icall_fast(ctx, base, t); return; }", Read(ops[0], ea).c_str(),
-                             xout.c_str()));
+                    Line(Fmt("\t{ uint32_t t = %s; X86_SAVE_FLAGS(); %s%s; return; }", Read(ops[0], ea).c_str(), xout.c_str(),
+                             IcallSite("t", va).c_str()));
                 }
             }
             pending_.valid = false;

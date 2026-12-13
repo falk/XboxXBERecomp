@@ -5,6 +5,8 @@
 #include <string>
 
 #include "analysis.h"
+#include "summary.h"
+#include "live_gprs.h"
 
 class CodeGen {
 public:
@@ -19,6 +21,7 @@ private:
 
     std::string EmitFunction(uint32_t entry);
     bool CheckHooks(const std::vector<uint32_t>& funcs) const;
+    bool CheckIcallTargets() const;
     int RetBytes(const std::vector<uint32_t>& body) const;  // the one ret n of a body, or -1
     void EmitHooks(uint32_t va, bool after);
     void EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, uint32_t next_body);
@@ -36,6 +39,7 @@ private:
     std::string Target(uint32_t t);  // goto or tail call
     std::string Hex(uint32_t v) const;
     std::string FuncName(uint32_t va) const;
+    std::string IcallSite(const std::string& target, uint32_t pc);  // cached dispatch, optionally profiled by guest PC
     void Line(const std::string& s) { body_ += s; body_ += '\n'; }
     void Unimpl(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
     std::string Text(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops) const;
@@ -49,6 +53,7 @@ private:
 
     const Analysis& an_;
     std::filesystem::path out_;
+    LivePlan* live_ = nullptr;  // only during hot partition emission
     std::string body_;
     uint32_t entry_ = 0;
     std::set<uint32_t> body_set_;
@@ -64,6 +69,8 @@ private:
     std::map<std::string, size_t> unimpl_;
     size_t insn_count_ = 0;
     int ret_bytes_ = -1;
+    size_t icache_n_ = 0;  // cache words of the partition being emitted (icall_cache)
+    size_t guarded_calls_ = 0;
 
     // Static x87 stack (codegen_x87.cpp): in a function where the stack depth relative to entry is known at every
     // instruction, st(i) is a local double (x87_fN, N the ring slot relative to the base x87_T) and the control word
@@ -87,4 +94,15 @@ private:
     size_t x87_funcs_ = 0, x87_static_funcs_ = 0;
     std::map<std::string, size_t> x87_fallback_;  // reason -> functions
     std::vector<uint32_t> x87_fallback_funcs_;
+
+    // Register summaries (summary.cpp, [xbe] call_summaries and flag_liveness): a direct call writes back and reloads
+    // only what its callee may read and change, a tail call saves only the flags its target may read
+    Summaries sums_;
+    bool sums_on_ = false;
+    const Summary* CallSummary(uint32_t t) const;  // the summary a direct call to t may use, nullptr: sync everything
+    std::string InlineLeaf(uint32_t target);      // exact tiny leaf body, or empty when not eligible
+    size_t inline_leaf_calls_ = 0;
+    bool CallTouchesX87(uint32_t t) const;         // a call to t needs the static x87 stack in ctx
+    std::string SaveFlags(uint32_t t) const;       // X86_SAVE_FLAGS() before a tail call to t (0: not a function)
+    size_t sync_calls_ = 0, sync_full_ = 0, sync_x87_skipped_ = 0;
 };

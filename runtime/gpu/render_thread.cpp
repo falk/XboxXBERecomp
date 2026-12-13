@@ -8,8 +8,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <smmintrin.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -85,6 +87,7 @@ std::vector<Range> StateRanges() {
 
 // equal bytes, 16 at a time: most of the state is compared on every draw
 bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+#ifdef _WIN32
     size_t i = 0;
     __m128i diff = _mm_setzero_si128();
     for (; i + 16 <= n; i += 16)
@@ -92,6 +95,9 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
                                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
     if (!_mm_testz_si128(diff, diff)) return false;
     return i == n || !std::memcmp(a + i, b + i, n - i);
+#else
+    return std::memcmp(a, b, n) == 0;
+#endif
 }
 
 using Clock = std::chrono::steady_clock;
@@ -145,7 +151,7 @@ public:
         Use(s.zs.header);
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
-        g_perf_capture_ns += Ns(t);
+        capture_ns_ += Ns(t);
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
@@ -165,7 +171,7 @@ public:
         Use(s.rt.header);
         Use(s.zs.header);
         if (flags & kClearTarget) Written(s.rt);
-        g_perf_capture_ns += Ns(t);
+        capture_ns_ += Ns(t);
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
@@ -186,7 +192,7 @@ public:
         Use(src.header);
         Use(dst.header);
         Written(dst);
-        g_perf_capture_ns += Ns(t);
+        capture_ns_ += Ns(t);
     }
 
     void Present(const Surface& front) override {
@@ -197,9 +203,10 @@ public:
         cur_->cmds.push_back(c);
         Use(front.header);
         uint64_t id = Submit();
-        g_perf_capture_ns += Ns(t);
-        // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
-        // the game like a frame rate cap, and the frame times the game measures match the frames shown
+        // the frame's capture time goes out once, not as an atomic add per draw
+        g_perf_capture_ns.fetch_add(capture_ns_ + Ns(t), std::memory_order_relaxed);
+        capture_ns_ = 0;
+        // the title records one frame while the one before it draws
         Wait(last_present_, WaitFor::Frame, nullptr);
         if (presents_) inner_->WaitGpuFrame(presents_ - 1);
         presents_++;
@@ -489,10 +496,12 @@ private:
     }
 
     void Run() {
+#ifdef _WIN32
         using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
         if (auto set = reinterpret_cast<SetDescription>(
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
+#endif
         for (;;) {
             Batch* b;
             {
@@ -579,6 +588,7 @@ private:
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind
     uint64_t next_id_ = 0, last_present_ = 0;
     uint64_t presents_ = 0;
+    uint64_t capture_ns_ = 0;  // this frame's recording time so far, published to g_perf_capture_ns at Present
 
     // the render thread
     State state_;

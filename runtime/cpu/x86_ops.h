@@ -20,6 +20,15 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 #define X86_MEMF32(a) (*(x86_f32u*)(base + (uint32_t)(a)))
 #define X86_MEMF64(a) (*(x86_f64u*)(base + (uint32_t)(a)))
 #define X86_PTR(T, a) ((T*)(base + (uint32_t)(a)))
+// [xbe] disp_fold: the host address of guest register r plus displacement d (within 64 KB either way) in 64 bits,
+// not wrapped at 4 GB, and accesses through it
+#define X86_EP(r, d) (base + (uint64_t)(uint32_t)(r) + (int64_t)(int32_t)(d))
+#define X86_EMEM8(p) (*(uint8_t*)(p))
+#define X86_EMEM16(p) (*(x86_u16u*)(p))
+#define X86_EMEM32(p) (*(x86_u32u*)(p))
+#define X86_EMEM64(p) (*(x86_u64u*)(p))
+#define X86_EMEMF32(p) (*(x86_f32u*)(p))
+#define X86_EMEMF64(p) (*(x86_f64u*)(p))
 
 // The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
 // exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
@@ -76,6 +85,24 @@ extern "C" __attribute__((used)) inline int _fltused = 0;
         X86_MEM32(x86_esp) = _v;   \
     } while (0)
 
+template <class... Offsets>
+inline void x86_prefetch(const uint8_t* base, uint32_t object, Offsets... offsets) {
+    (__builtin_prefetch(base + uint32_t(object + uint32_t(offsets))), ...);
+}
+// node: {next, ..., item at `item`}; the next node's item, and the node after it
+template <class... Offsets>
+inline void x86_prefetch_list(const uint8_t* base, uint32_t node, uint32_t item, Offsets... offsets) {
+    const uint32_t next = X86_MEM32(node);
+    if (!next) return;
+    x86_prefetch(base, X86_MEM32(next + item), offsets...);
+    __builtin_prefetch(base + X86_MEM32(next));
+}
+// the object a slot of a pointer array holds, slot below end
+template <class... Offsets>
+inline void x86_prefetch_slot(const uint8_t* base, uint32_t slot, uint32_t end, Offsets... offsets) {
+    if (slot < end) x86_prefetch(base, X86_MEM32(slot), offsets...);
+}
+
 #define X86_SAVE_FLAGS() (ctx.cf = cf, ctx.zf = zf, ctx.sf = sf, ctx.of = of, ctx.pf = pf)
 #define X86_LOAD_FLAGS() uint32_t cf = ctx.cf, zf = ctx.zf, sf = ctx.sf, of = ctx.of, pf = ctx.pf
 #define X86_BARRIER() __asm__ volatile("" ::: "memory")
@@ -89,7 +116,12 @@ X86_HOST_API void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target);
 // on C++ catch continuations; those, empty slots and targets outside the code go through x86_icall.
 extern X86_HOST_API X86Func* const* x86_icall_table;
 extern X86_HOST_API uint32_t x86_icall_lo, x86_icall_count;
-inline void x86_icall_fast(X86Context& ctx, uint8_t* base, uint32_t target) {
+#ifdef XBE_CHECK_GUEST_ABI
+#define X86_FAST_DISPATCH_NAME x86_icall_fast_unchecked
+#else
+#define X86_FAST_DISPATCH_NAME x86_icall_fast
+#endif
+inline void X86_FAST_DISPATCH_NAME(X86Context& ctx, uint8_t* base, uint32_t target) {
     uint32_t i = target - x86_icall_lo;
     if (i < x86_icall_count) {
         uintptr_t f = reinterpret_cast<uintptr_t>(x86_icall_table[i]);
@@ -101,10 +133,78 @@ inline void x86_icall_fast(X86Context& ctx, uint8_t* base, uint32_t target) {
     }
     x86_icall(ctx, base, target);
 }
+#undef X86_FAST_DISPATCH_NAME
+// [xbe] icall_cache: an indirect call site's own cache of its last target, one 64 bit word read and written whole
+// (relaxed atomics, so threads sharing a site never see half an entry): the guest target in the high half, the host
+// function in the low half as its offset from x86_icall_miss (never 0; set only for targets within 2 GB of it).
+// A hit is one load of a word beside the caller's other sites instead of the dispatch table's slot (a 32 MB table,
+// a cache and TLB miss for most calls); a miss (x86_icall_miss, cpu/dispatch.cpp) takes the table as x86_icall_fast
+// does and fills the site.
+#if defined(__ELF__)
+#define X86_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define X86_HIDDEN
+#endif
+X86_HIDDEN void x86_icall_miss(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site);
+// X86_ICALL_STATS (a measuring build): hits, misses and refills of a filled site, logged now and then
+#ifdef X86_ICALL_STATS
+extern uint64_t x86_icall_stats[3];
+void x86_icall_report();
+#define X86_ICALL_COUNT(i) (x86_icall_stats[i]++)
+#else
+#define X86_ICALL_COUNT(i) ((void)0)
+#endif
+#ifdef XBE_CHECK_GUEST_ABI
+#define X86_SITE_DISPATCH_NAME x86_icall_site_unchecked
+#else
+#define X86_SITE_DISPATCH_NAME x86_icall_site
+#endif
+inline void X86_SITE_DISPATCH_NAME(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
+    uint64_t c = __atomic_load_n(site, __ATOMIC_RELAXED);
+    if (uint32_t(c >> 32) == target && uint32_t(c)) {
+        X86_ICALL_COUNT(0);
+        ctx.last_icall = target;
+        reinterpret_cast<X86Func*>(reinterpret_cast<uintptr_t>(&x86_icall_miss) + intptr_t(int32_t(uint32_t(c))))(ctx, base);
+        return;
+    }
+    x86_icall_miss(ctx, base, target, site);
+}
+#undef X86_SITE_DISPATCH_NAME
+#ifdef XBE_CHECK_GUEST_ABI
+// Diagnostic only: no guest-memory reads, repairs, ABI assumptions or changed
+// synchronization. ESP is measured from callee entry, after a CALL's push.
+X86_HOST_API void x86_abi_check_record(uint32_t target, uint32_t nv_mask, uint32_t delta, bool threw) noexcept;
+template<class Invoke>
+inline void x86_abi_checked_call(X86Context& ctx, uint32_t target, Invoke invoke) {
+    const uint32_t bx = ctx.ebx, si = ctx.esi, di = ctx.edi, bp = ctx.ebp, sp = ctx.esp;
+    auto report = [&](bool threw) noexcept {
+        const uint32_t mask = (ctx.ebx != bx ? 0x08u : 0) | (ctx.ebp != bp ? 0x20u : 0) |
+                              (ctx.esi != si ? 0x40u : 0) | (ctx.edi != di ? 0x80u : 0);
+        x86_abi_check_record(target, mask, ctx.esp - sp, threw);
+    };
+    try { invoke(); }
+    catch (...) { report(true); throw; }
+    report(false);
+}
+inline void x86_icall_fast(X86Context& ctx, uint8_t* base, uint32_t target) {
+    x86_abi_checked_call(ctx, target, [&] { x86_icall_fast_unchecked(ctx, base, target); });
+}
+inline void x86_icall_site(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
+    x86_abi_checked_call(ctx, target, [&] { x86_icall_site_unchecked(ctx, base, target, site); });
+}
+#endif
+// Diagnostic builds only emit this wrapper. It observes guest PCs, not ASLR-
+// dependent host addresses; normal generated code and dispatch remain unchanged.
+X86_HOST_API void x86_icall_profile_record(uint32_t pc, uint32_t target);
+inline void x86_icall_site_profile(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site, uint32_t pc) {
+    x86_icall_profile_record(pc, target);
+    x86_icall_site(ctx, base, target, site);
+}
 // a jump to a C++ catch continuation unwinds the host stack to the frame that resumes there (esp as the CRT set it)
 struct X86Resume {
     uint32_t target, esp;
 };
+X86_HOST_API void x86_resume_in(X86Context& ctx, uint8_t* base, X86Resume r, uint32_t frame);
 X86_HOST_API void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r);
 X86_HOST_API void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal);
 [[noreturn]] X86_HOST_API void x86_trap(X86Context& ctx, uint32_t va, const char* what);
@@ -413,7 +513,9 @@ inline void x86_rep_movs(X86Context& ctx, uint8_t* base, uint32_t w) {
     }
     int32_t d = ctx.df ? -int32_t(w) : int32_t(w);
     for (; n; n--) {
-        std::memcpy(base + ctx.edi, base + ctx.esi, w);
+        uint32_t v;
+        std::memcpy(&v, base + ctx.esi, w);
+        std::memcpy(base + ctx.edi, &v, w);
         ctx.esi += d;
         ctx.edi += d;
     }
@@ -436,4 +538,106 @@ inline void x86_rep_stos(X86Context& ctx, uint8_t* base, uint32_t w) {
         ctx.edi += d;
     }
     ctx.ecx = 0;
+}
+
+// rep movs and rep stos on a function's register locals ([xbe] rep_inline): the same element semantics as x86_rep_movs
+// and x86_rep_stos, without the context. Forward with no harmful overlap (the destination not inside the source's
+// bytes ahead of it) and no wrap past 4 GB, the copy is one memmove, a fill whose bytes are all equal one memset; the
+// final esi, edi and ecx are computed once. Otherwise (df set, an overlap, a wrap) it goes element by element, as the
+// CPU does.
+inline void x86_rep_movsl(uint8_t* base, uint32_t& edi, uint32_t& esi, uint32_t& ecx, uint32_t df, uint32_t w) {
+    uint32_t n = ecx;
+    if (!n) return;
+    uint64_t bytes = uint64_t(n) * w;
+    if (!df && bytes <= 0x100000000ull - edi && bytes <= 0x100000000ull - esi && (edi - esi >= bytes || edi <= esi)) {
+        std::memmove(base + edi, base + esi, size_t(bytes));
+        esi += uint32_t(bytes);
+        edi += uint32_t(bytes);
+        ecx = 0;
+        return;
+    }
+    int32_t d = df ? -int32_t(w) : int32_t(w);
+    uint32_t s = esi, t = edi;
+    for (; n; n--) {
+        uint32_t v;
+        std::memcpy(&v, base + s, w);
+        std::memcpy(base + t, &v, w);
+        s += d;
+        t += d;
+    }
+    esi = s;
+    edi = t;
+    ecx = 0;
+}
+
+// Opt-in REP MOVS lowering: for a count the host optimizer proves constant,
+// a short element loop avoids generic memmove/range checks. Keep uint32_t
+// addresses and a temporary per element: direction, 4-GB wrap and overlapping
+// elements must follow x86 order, rather than whole-range memmove semantics.
+// Otherwise delegate to the existing generic implementation without a new
+// runtime count branch. Generated callers pass distinct register references
+// and widths 1, 2 or 4.
+inline void x86_rep_movsl_small(uint8_t* base, uint32_t& edi, uint32_t& esi, uint32_t& ecx, uint32_t df, uint32_t w) {
+    uint32_t n = ecx;
+    if (__builtin_constant_p(n) && n <= 16) {
+        int32_t d = df ? -int32_t(w) : int32_t(w);
+        uint32_t s = esi, t = edi;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t v = 0;
+            std::memcpy(&v, base + s, w);
+            std::memcpy(base + t, &v, w);
+            s += d;
+            t += d;
+        }
+        esi = s;
+        edi = t;
+        ecx = 0;
+        return;
+    }
+    x86_rep_movsl(base, edi, esi, ecx, df, w);
+}
+
+// Value interface: keep generated caller register locals from escaping when
+// the compiler chooses an out-of-line REP helper. ECX is zero on normal return.
+struct X86RepMovsResult { uint32_t edi, esi; };
+inline X86RepMovsResult x86_rep_movsv(uint8_t* base, uint32_t edi, uint32_t esi, uint32_t ecx, uint32_t df, uint32_t w) {
+    x86_rep_movsl(base, edi, esi, ecx, df, w);
+    return {edi, esi};
+}
+inline X86RepMovsResult x86_rep_movsv_small(uint8_t* base, uint32_t edi, uint32_t esi, uint32_t ecx, uint32_t df, uint32_t w) {
+    x86_rep_movsl_small(base, edi, esi, ecx, df, w);
+    return {edi, esi};
+}
+
+inline void x86_rep_stosl(uint8_t* base, uint32_t& edi, uint32_t& ecx, uint32_t eax, uint32_t df, uint32_t w) {
+    uint32_t n = ecx;
+    if (!n) return;
+    uint32_t v = w == 1 ? uint8_t(eax) * 0x01010101u : w == 2 ? uint16_t(eax) * 0x00010001u : eax;
+    uint64_t bytes = uint64_t(n) * w;
+    if (!df && bytes <= 0x100000000ull - edi) {
+        if ((v & 0xFF) * 0x01010101u == v) std::memset(base + edi, uint8_t(v), size_t(bytes));
+        else if (w == 4) {
+            uint8_t* p = base + edi;
+            for (uint32_t i = 0; i < n; i++) std::memcpy(p + i * 4, &v, 4);
+        } else {
+            uint8_t* p = base + edi;
+            for (uint32_t i = 0; i < n; i++) std::memcpy(p + i * 2, &v, 2);
+        }
+        edi += uint32_t(bytes);
+        ecx = 0;
+        return;
+    }
+    int32_t d = df ? -int32_t(w) : int32_t(w);
+    uint32_t t = edi;
+    for (; n; n--) {
+        std::memcpy(base + t, &v, w);
+        t += d;
+    }
+    edi = t;
+    ecx = 0;
+}
+
+inline uint32_t x86_rep_stosv(uint8_t* base, uint32_t edi, uint32_t ecx, uint32_t eax, uint32_t df, uint32_t w) {
+    x86_rep_stosl(base, edi, ecx, eax, df, w);
+    return edi;
 }

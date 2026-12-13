@@ -14,11 +14,17 @@
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "core/log.h"
 #include "cpu/x86_ops.h"
+#include "cpu/icall_profile.h"
+#ifdef XBE_CHECK_GUEST_ABI
+#include "cpu/abi_check.h"
+#endif
 #include "kernel/kernel.h"
 #include "xdk/hle.h"
 
@@ -77,6 +83,97 @@ Export g_exports[400];
 
 X86Func* const* x86_icall_table = nullptr;
 uint32_t x86_icall_lo = 0, x86_icall_count = 0;
+
+#ifdef XBE_CHECK_GUEST_ABI
+void x86_abi_check_record(uint32_t target, uint32_t nv_mask, uint32_t delta, bool threw) noexcept {
+    // No new static TLS. Failed reporting must not replace a guest exception.
+    struct State { std::mutex lock; X86ABICheck<> counts; std::atomic<uint64_t> report_failures{0}; };
+    static State state;
+    try {
+        X86ABICheck<>::Row changed;
+        bool issue;
+        uint64_t calls = 0, returns = 0, throws = 0, bad = 0, dropped = 0;
+        std::vector<X86ABICheck<>::Row> rows;
+        {
+            std::lock_guard lock(state.lock);
+            issue = state.counts.Record(target, nv_mask, delta, threw, changed);
+            if (!(state.counts.Calls() & ((1u << 18) - 1))) {
+                calls = state.counts.Calls(); returns = state.counts.Returns(); throws = state.counts.Throws();
+                bad = state.counts.NVBad(); dropped = state.counts.Dropped(); rows = state.counts.Rows();
+            }
+        }
+        if (issue)
+            LOGR("abi-check: observed target=%08X nv=%02X delta=%u min=%u max=%u", changed.target,
+                 changed.nv_mask, changed.delta, changed.min_delta, changed.max_delta);
+        if (!calls) return;
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return a.calls != b.calls ? a.calls > b.calls : a.target < b.target;
+        });
+        const size_t issues = size_t(std::count_if(rows.begin(), rows.end(), [](const auto& r) { return r.nv_bad || r.other_delta; }));
+        std::vector<X86ABICheck<>::Row> selected;
+        for (const auto& row : rows)
+            if ((row.nv_bad || row.other_delta) && selected.size() < 128) selected.push_back(row);
+        const size_t issues_printed = selected.size();
+        for (size_t i = 0; i < std::min(size_t(16), rows.size()); ++i)
+            if (!rows[i].nv_bad && !rows[i].other_delta) selected.push_back(rows[i]);
+        LOGR("abi-check: begin snapshot=%llu returns=%llu throws=%llu nv_bad=%llu targets=%zu dropped=%llu issues=%zu truncated=%zu rows=%zu report_failures=%llu",
+             (unsigned long long)calls, (unsigned long long)returns, (unsigned long long)throws, (unsigned long long)bad,
+             rows.size(), (unsigned long long)dropped, issues, issues - issues_printed, selected.size(),
+             (unsigned long long)state.report_failures.load(std::memory_order_relaxed));
+        for (const auto& row : selected)
+            LOGR("abi-check: row snapshot=%llu target=%08X calls=%llu returns=%llu throws=%llu nv_bad=%llu nv=%02X delta=%u other_delta=%llu min=%u max=%u",
+                 (unsigned long long)calls, row.target, (unsigned long long)row.calls, (unsigned long long)row.returns,
+                 (unsigned long long)row.throws, (unsigned long long)row.nv_bad, row.nv_mask, row.delta,
+                 (unsigned long long)row.other_delta, row.min_delta, row.max_delta);
+        LOGR("abi-check: end snapshot=%llu", (unsigned long long)calls);
+    } catch (...) {
+        state.report_failures.fetch_add(1, std::memory_order_relaxed);
+        // Counters are diagnostic only. The guest's control flow must survive
+        // allocation or logger failures, including while unwinding.
+    }
+}
+#endif
+
+void x86_icall_profile_record(uint32_t pc, uint32_t target) {
+    // Keep diagnostic state out of the title's static TLS layout. Only the
+    // explicitly instrumented build pays for this lock; never hold it while logging.
+    struct Thread { X86ICallProfile interval; uint64_t completed = 0; };
+    struct State { std::mutex lock; std::unordered_map<std::thread::id, Thread> threads; };
+    static State state;
+    const auto id = std::this_thread::get_id();
+    std::vector<X86ICallProfile::Row> rows;
+    unsigned long long snapshot, start, dropped;
+    size_t pairs;
+    {
+        std::lock_guard<std::mutex> lock(state.lock);
+        auto& thread = state.threads[id];
+        auto& profile = thread.interval;
+        profile.Record(pc, target);
+        if (profile.Calls() & ((1u << 18) - 1)) return;
+        rows = profile.Top(64);
+        start = (unsigned long long)thread.completed;
+        thread.completed += profile.Calls();
+        snapshot = (unsigned long long)thread.completed;
+        dropped = (unsigned long long)profile.Dropped();
+        pairs = profile.Pairs();
+        profile.Clear();
+    }
+    const auto thread = (unsigned long long)std::hash<std::thread::id>{}(id);
+    LOGR("icall-profile: begin thread=%llX snapshot=%llu pairs=%zu dropped=%llu rows=%zu start=%llu", thread, snapshot,
+         pairs, dropped, rows.size(), start);
+    for (const auto& row : rows)
+        LOGR("icall-profile: row thread=%llX snapshot=%llu pc=%08X target=%08X count=%llu site_total=%llu",
+             thread, snapshot, row.pc, row.target, (unsigned long long)row.count, (unsigned long long)row.site_total);
+    LOGR("icall-profile: end thread=%llX snapshot=%llu", thread, snapshot);
+}
+#ifdef X86_ICALL_STATS
+uint64_t x86_icall_stats[3];
+void x86_icall_report() {
+    uint64_t h = x86_icall_stats[0], m = x86_icall_stats[1];
+    LOGI("icall cache: %llu hits, %llu misses (%llu refills of a filled site), %.2f%% hits", (unsigned long long)h,
+         (unsigned long long)m, (unsigned long long)x86_icall_stats[2], h + m ? 100.0 * double(h) / double(h + m) : 0.0);
+}
+#endif
 
 // synthetic guest addresses for kernel functions reached through a pointer
 constexpr uint32_t kKernelThunkBase = 0xFE000000;
@@ -185,9 +282,45 @@ void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     x86_trap(ctx, ret, "indirect call to unknown code");
 }
 
+// [xbe] icall_cache: a site that missed (x86_ops.h); its address is the anchor of the sites' offsets
+void x86_icall_miss(X86Context& ctx, uint8_t* base, uint32_t target, uint64_t* site) {
+#ifdef X86_ICALL_STATS
+    X86_ICALL_COUNT(1);
+    if (*site) X86_ICALL_COUNT(2);
+    if (!(x86_icall_stats[1] & 0x3FFFF)) x86_icall_report();
+#endif
+    uint32_t i = target - x86_icall_lo;
+    if (i < x86_icall_count) {
+        uintptr_t f = reinterpret_cast<uintptr_t>(x86_icall_table[i]);
+        if (f && !(f & 1)) {
+            intptr_t d = intptr_t(f) - intptr_t(reinterpret_cast<uintptr_t>(&x86_icall_miss));
+            if (d && d == intptr_t(int32_t(d)))
+                __atomic_store_n(site, uint64_t(target) << 32 | uint32_t(int32_t(d)), __ATOMIC_RELAXED);
+            ctx.last_icall = target;
+            reinterpret_cast<X86Func*>(f)(ctx, base);
+            return;
+        }
+    }
+    x86_icall(ctx, base, target);
+}
+
 void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r) {
     ctx.esp = r.esp;
     dispatch::Find(r.target)(ctx, base);
+}
+
+// A resumed function can jump to the same frame repeatedly. Each jump
+// needs a new catch scope. Pass jumps to enclosing frames up the stack.
+void x86_resume_in(X86Context& ctx, uint8_t* base, X86Resume r, uint32_t frame) {
+    for (;;) {
+        try {
+            x86_resume(ctx, base, r);
+            return;
+        } catch (const X86Resume& next) {
+            if (next.esp >= frame) throw;
+            r = next;
+        }
+    }
 }
 
 void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal) {

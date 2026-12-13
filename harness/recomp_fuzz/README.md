@@ -14,6 +14,11 @@ The ARM build requires clang, an aarch64 Linux cross linker/sysroot, and qemu-us
 The `x86` build runs directly on an x86 Linux host. Do not use this Linux executable
 as a Horizon performance benchmark.
 
+`run.sh` queries the executable's `--count` before dividing work, so games with
+more than 16,000 functions are covered too. A failed worker fails the run even if
+the last worker succeeds; partial outputs/errors remain available for diagnosis.
+`python3 test_runner.py` checks those cases and exported/legacy hook declarations.
+
 Important limits: trials that time out or exhaust the memory budget are excluded.
 Default-NaN mode and input canonicalization hide NaN payload/sign differences; this
 suite does not prove x86 NaN operand-order exactness. It also does not establish

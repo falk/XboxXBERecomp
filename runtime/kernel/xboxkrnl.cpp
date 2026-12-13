@@ -659,9 +659,12 @@ KERNEL_EXPORT(233, NtWaitForSingleObject, 3) {
     return Wait(&raw, 1, false, TimeoutArg(a[2]), a[1] & 0xFF);
 }
 
+void (*g_before_wait)(Thread* self, uint32_t handle, Object& o) = nullptr;
+
 KERNEL_EXPORT(234, NtWaitForSingleObjectEx, 4) {
     ObjectRef o = FromHandle(a[0]);
     if (!o) return kInvalidHandle;
+    if (g_before_wait) g_before_wait(Current(), a[0], *o);
     Object* raw = o.get();
     return Wait(&raw, 1, false, TimeoutArg(a[3]), a[2] & 0xFF);
 }

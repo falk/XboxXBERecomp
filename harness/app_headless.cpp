@@ -51,6 +51,9 @@ std::recursive_mutex& UiLock() {
 
 #ifndef __SWITCH__
 // XBE_PACE=1: presents at 60 Hz, for menus whose idle timers count frames; else as fast as the game runs
+#ifdef __SWITCH__
+__attribute__((weak))  // A port may provide its own display pacing.
+#endif
 void Pace() {
     static const bool pace = [] {
         const char* e = std::getenv("XBE_PACE");

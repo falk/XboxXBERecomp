@@ -333,6 +333,8 @@ ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_r
     SetupGuestBlocks(*t, stack_size, tls_size);
     Bind(t, t->ethread);
     if (suspended) t->suspend = 1;
+    t->start_routine = start_routine;
+    t->start_context = start_context;
     std::lock_guard<std::mutex> lock(g_start_lock);
     g_start[t.get()] = {system_routine, start_routine, start_context};
     return t;
