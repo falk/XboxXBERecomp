@@ -12,6 +12,22 @@ enum class Level { Debug, Info, Warn, Error, Report };
 // release: dir/prefix.log, carried on when append; debug: dir/prefix_NNN.log per run, newest 30 kept
 void Init(const std::string& dir, const std::string& prefix, bool append = false);
 void Write(Level lv, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+
+#define XBE_LOG_INFO_BATCH 1
+// Defer this thread's info lines until the next Flush or unbatched write.
+// Use for short reports with a periodic Flush on another thread. Nested
+// scopes share the outer batch. Warnings and errors remain synchronous.
+class InfoBatch {
+public:
+    InfoBatch();
+    ~InfoBatch();
+    InfoBatch(const InfoBatch&) = delete;
+    InfoBatch& operator=(const InfoBatch&) = delete;
+
+private:
+    std::string lines_;
+};
+
 void Flush();
 const std::string& Path();
 
