@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
+#include <thread>
 #include <random>
 
 #include "app/app.h"
@@ -144,8 +146,6 @@ uint32_t PrimaryAddress() {
     return addr;
 }
 
-void Pump();
-
 void Init() {
     std::call_once(g_init, [] {
         WSADATA wsa;
@@ -153,7 +153,6 @@ void Init() {
         g_instance = app::Instance();
         g_local = g_instance ? htonl(0x7F000000u | uint32_t(g_instance)) : PrimaryAddress();
         LOGI("xnet: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
-        std::thread(Pump).detach();
     });
 }
 
@@ -301,12 +300,33 @@ bool TryComplete(PendingRecv& p) {
     return true;
 }
 
-void Pump() {
+// A title may initialize XNet without ever posting a pending receive.
+// Startup, queue transitions and the stop flag are serialized by g_lock.
+struct ReceivePump {
+    std::condition_variable ready;
+    bool stopping = false;
+    std::thread worker;
+
+    void Run();
+
+    ~ReceivePump() {
+        {
+            std::lock_guard lock(g_lock);
+            stopping = true;
+        }
+        ready.notify_one();
+        if (worker.joinable()) worker.join();
+    }
+};
+
+void ReceivePump::Run() {
     for (;;) {
         fd_set set;
         FD_ZERO(&set);
         {
-            std::lock_guard<std::mutex> lock(g_lock);
+            std::unique_lock lock(g_lock);
+            ready.wait(lock, [this] { return stopping || !g_pending.empty(); });
+            if (stopping) return;
             for (auto& p : g_pending) {
                 auto it = g_sockets.find(p.sock);
                 if (it != g_sockets.end() && set.fd_count < FD_SETSIZE) FD_SET(it->second.s, &set);
@@ -324,8 +344,8 @@ void Pump() {
         std::lock_guard<std::mutex> lock(g_lock);
         for (size_t i = 0; i < g_pending.size();) {
             auto it = g_sockets.find(g_pending[i].sock);
-            bool ready = it == g_sockets.end() || FD_ISSET(it->second.s, &set);
-            if (ready && TryComplete(g_pending[i]))
+            bool readable = it == g_sockets.end() || FD_ISSET(it->second.s, &set);
+            if (readable && TryComplete(g_pending[i]))
                 g_pending.erase(g_pending.begin() + ptrdiff_t(i));
             else
                 i++;
@@ -719,9 +739,23 @@ uint32_t RecvOverlapped(uint32_t sock, uint32_t bufs, uint32_t count, uint32_t r
         }
         if (err != WSAEWOULDBLOCK) return Fail(err);
         if (ovl) {
+            // Start before marking the request pending. A failed launch leaves
+            // the event and status untouched and the next call can retry.
+            constexpr int kNoBuffers = 10055;  // WSAENOBUFS
+            try {
+                static ReceivePump pump;
+                if (!pump.worker.joinable())
+                    pump.worker = std::thread(&ReceivePump::Run, &pump);
+                g_pending.push_back(std::move(p));
+                if (g_pending.size() == 1) pump.ready.notify_one();
+            } catch (const std::system_error& e) {
+                LOGE("xnet: receive worker startup failed (%d): %s", e.code().value(), e.what());
+                return Fail(kNoBuffers);
+            } catch (const std::bad_alloc&) {
+                return Fail(kNoBuffers);
+            }
             W32(ovl + kOvlStatus, kOvlPending);
             if (auto o = kernel::FromHandle(R32(ovl + kOvlEvent))) kernel::ResetEvent(*o);
-            g_pending.push_back(std::move(p));
             return Fail(WSA_IO_PENDING);
         }
         if (k.nonblocking) return Fail(err);
