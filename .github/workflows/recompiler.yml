@@ -1,0 +1,31 @@
+name: Switch recompiler
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S tools/recomp -B build/recomp -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/recomp --parallel 2
+      - run: ctest --test-dir build/recomp --output-on-failure
+      - name: Check indirect calls, inlining and register state
+        run: |
+          tool="$PWD/build/recomp/xbe_recomp"
+          cd harness/recomp_fuzz
+          python3 test_runner.py
+          python3 test_icall_profile.py
+          for test in icall_target inline_leaf frame_escape movd_codegen rep_small_codegen rep_value_codegen; do
+            python3 "test_$test.py" --tool "$tool" --out "$RUNNER_TEMP/$test"
+          done
+          python3 test_summary_exceptions.py --tool "$tool" --fixture "$RUNNER_TEMP/icall_target/fixture.xbe"

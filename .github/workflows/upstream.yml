@@ -1,0 +1,25 @@
+name: Check upstream
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'falk/XboxXBERecomp'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for new SDK commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...TGP482:main?per_page=1" --jq .ahead_by)
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...TGP482:main"
+          echo "Upstream has $ahead new commits. [Review the changes]($url)" >> "$GITHUB_STEP_SUMMARY"
+          if (( ahead > 0 )); then
+            echo "::error::Upstream has $ahead new commits. Review $url"
+            exit 1
+          fi

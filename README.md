@@ -13,9 +13,18 @@ This tool was originally created for porting [Tom Clancy's Splinter Cell: Double
 > [!NOTE]
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
 
-## Switch recompiler branch
+## Switch SDK
 
-This branch builds the host generator independently of the desktop runtime.
+Use `main` for Switch development. It contains the Cortex-A57 work and the
+shared runtime. Each port pins a tested commit in `switch/tools/recompiler.cmake`.
+Merge [upstream](https://github.com/TGP482/XboxXBERecomp) into `main` with
+a merge commit to preserve both histories. Run the generator tests and
+rebuild all four Switch ports before updating their pins. Check gameplay
+on hardware before releasing a build.
+
+## Building the Switch recompiler
+
+The SDK builds the host generator independently of the desktop runtime.
 On Linux, use CMake 3.25 or newer, a C++20 compiler, Python 3 and GNU binutils.
 
 ```sh
@@ -35,7 +44,7 @@ Supply `hot_functions` to group profiled code into separate partitions.
 [Register passing](tools/recomp/LIVE_GPRS.md) is a separate experiment
 that requires a baseline link and a verified list of weak aliases.
 
-Chaos Theory and BLACK can use the Switch runtime from this branch.
+BLACK, Chaos Theory and Burnout 3 use the shared Switch runtime.
 Crimson Skies uses this generator with its port-specific runtime. Its
 configuration uses `setjmp` for repeated continuations and trusted
 `[[inline]]` statements for read-only prefetch hints. These statements
