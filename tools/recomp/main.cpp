@@ -71,6 +71,7 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //     only those it may change (interprocedural summaries, summary.cpp)
 //   [xbe] summary_exceptions = [function, ...]  force full incoming call synchronization for these entries;
 //     entries must be discovered functions. Included lists are combined. Existing native/SEH exclusions remain.
+//   [xbe] inline_load_leaf = true  allow a single 32-bit MOV from memory (requires inline_leaf)
 //   [xbe] inline_leaf = true  inline exact ret / 32-bit GPR mov+ret leaves (requires call_summaries)
 //   [xbe] call_keep_gprs = true or [caller, ...]  keep GPR locals that a direct callee is proven to preserve;
 //     SIMD registers keep the normal reload policy. Requires call_summaries. Default false. Use a caller list
@@ -216,6 +217,14 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             return false;
         }
         cfg.inline_leaf = *value;
+    }
+    if (auto node = t["xbe"]["inline_load_leaf"]) {
+        auto value = node.value<bool>();
+        if (!value) {
+            std::fprintf(stderr, "%s: [xbe] inline_load_leaf: expected a bool\n", path.string().c_str());
+            return false;
+        }
+        cfg.inline_load_leaf = *value;
     }
     if (auto exceptions = t["xbe"]["summary_exceptions"]) {
         auto array = exceptions.as_array();
@@ -473,6 +482,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s: %s is in both [symbols] and [names]\n", args[0].c_str(), name.c_str());
             return 1;
         }
+    if (cfg.inline_load_leaf && !cfg.inline_leaf) {
+        std::fprintf(stderr, "%s: [xbe] inline_load_leaf requires inline_leaf\n", cfg_path.string().c_str());
+        return 1;
+    }
     if (cfg.inline_leaf && !cfg.call_summaries) {
         std::fprintf(stderr, "%s: [xbe] inline_leaf requires call_summaries\n", cfg_path.string().c_str());
         return 1;

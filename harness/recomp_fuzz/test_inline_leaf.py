@@ -21,7 +21,10 @@ leaves = [(bytes([0x89, 0xC0 | src << 3 | dst]), True)
 leaves += [(bytes([0xB8 + dst]) + struct.pack('<I', imm), True)
            for dst in range(8) if dst != 4 for imm in (0, 1, 0x80000000, 0xFFFFFFFF)]
 leaves += [(b'', True), (b'\x66\x89\xC8', False),
-           (b'\x8B\x04\x24', False), (b'\x83\xC0\x01', False)]
+           (b'\x8B\x04\x24', True), (b'\x8B\x44\x24\x04', True),
+           (b'\x8B\x0D\x01\x10\x03\x00', True),
+           (b'\x8B\x54\x24\x01', True), (b'\x8B\x49\x04', True),
+           (b'\x8B\x14\x81', True), (b'\x64\x8B\x01', False), (b'\x83\xC0\x01', False)]
 code = bytearray(0x23000)
 addresses, hints, cases = [], [], []
 for i, (mov, eligible) in enumerate(leaves):
@@ -62,7 +65,7 @@ HostReplaceable={cases[0][0]}
 wrappers = []
 for mode in ('off', 'on'):
     gen = out/mode; cfg = out/f'{mode}.toml'
-    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={str(mode == "on").lower()}', 1))
+    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={str(mode == "on").lower()}\ninline_load_leaf={str(mode == "on").lower()}', 1))
     subprocess.run([str(a.tool.resolve()), str(cfg), str(fixture), str(gen)], check=True, capture_output=True)
     body = (gen/'x86_recomp.0.cpp').read_text()
     if mode == 'on':
@@ -83,6 +86,11 @@ for name, value, summaries in [('type', '"true"', True), ('dependency', 'true', 
     cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={value}', 1).replace('call_summaries=true', f'call_summaries={str(summaries).lower()}'))
     result = subprocess.run([str(a.tool.resolve()), str(cfg)], capture_output=True, text=True)
     assert result.returncode and 'inline_leaf' in result.stderr
+for name, value in [('type', '"true"'), ('dependency', 'true')]:
+    cfg = out/f'bad-load-{name}.toml'
+    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_load_leaf={value}', 1))
+    result = subprocess.run([str(a.tool.resolve()), str(cfg)], capture_output=True, text=True)
+    assert result.returncode and 'inline_load_leaf' in result.stderr
 declarations = ''.join(f'extern "C" void {mode}_sub_{address:08X}(X86Context&,uint8_t*);\n' for mode in ('off','on') for address in addresses)
 entries = ',\n'.join('{'+','.join([str(target), f'off_sub_{target:08X}',f'on_sub_{target:08X}',f'off_sub_{direct:08X}',f'on_sub_{direct:08X}',f'off_sub_{guarded:08X}',f'on_sub_{guarded:08X}'])+'}' for target,direct,guarded,_ in cases)
 test = out/'test.cpp'
@@ -112,6 +120,7 @@ int main() {
         X86Context ca{},cb{};
         auto* words=reinterpret_cast<uint32_t*>(&ca);
         for(size_t i=0;i<sizeof(ca)/4;++i) words[i]=random();
+        ca.ecx=0x30101; ca.eax=trial; ca.fs_base=0;
         ca.esp=trial%2?4:0x20000; ca.top &= 7;
         cb=ca; ma.fill(uint8_t(trial)); mb=ma;
         uint32_t target=mode<2?e.target:mode==2?entries[2].target:mode==3?0xFD000004:entries[0].target;

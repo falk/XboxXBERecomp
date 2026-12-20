@@ -209,10 +209,21 @@ std::string CodeGen::InlineLeaf(uint32_t target) {
             mov.operand_count_visible != 2 || target + mov.length != body.back() ||
             ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size != 32 ||
             !Reg32Name(ops[0].reg.value) || ops[0].reg.value == ZYDIS_REGISTER_ESP) return "";
-        if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        std::string ea;
+        if (ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            // Use the ordinary guest memory operation after the caller pushes
+            // the return PC. In particular [esp] must observe that new word.
+            const auto& src = ops[1];
+            if (!an_.cfg.inline_load_leaf || mov.address_width != 32 || src.size != 32 ||
+                src.mem.type != ZYDIS_MEMOP_TYPE_MEM ||
+                (src.mem.segment != ZYDIS_REGISTER_DS && src.mem.segment != ZYDIS_REGISTER_SS) ||
+                (src.mem.base != ZYDIS_REGISTER_NONE && !Reg32Name(src.mem.base)) ||
+                (src.mem.index != ZYDIS_REGISTER_NONE && !Reg32Name(src.mem.index))) return "";
+            ea = AddrExpr(src);
+        } else if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
             if (ops[1].size != 32 || !Reg32Name(ops[1].reg.value)) return "";
         } else if (ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || ops[1].size != 32) return "";
-        code = Write(ops[0], "", Read(ops[1], "")) + " ";
+        code = Write(ops[0], "", Read(ops[1], ea)) + " ";
     }
     ++inline_leaf_calls_;
     return code + Fmt("ctx.esp += %uu;", cleanup);
