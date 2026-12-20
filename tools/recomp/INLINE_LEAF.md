@@ -28,6 +28,8 @@ python3 tools/recomp/switch_config.py config/game.toml out/game.toml --native sr
 The overlay includes the original TOML, clears the desktop library, and enables
 summaries, both leaf modes and flag liveness unless disabled in the source
 [xbe] table. Pass `--rep-inline` with a runtime that supports inline REP.
+For games where inlining costs frame time, pass `--opt-in-leaves`. This keeps
+both leaf modes off unless the source config sets `inline_leaf = true`.
 Regenerate before checking the build cache. Its input hash covers the source
 TOML and native sources. Track other included TOMLs and the compiler separately.
 

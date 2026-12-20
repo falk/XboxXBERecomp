@@ -8,7 +8,7 @@ from pathlib import Path
 import tomllib
 
 
-def configure(source, output, native, rep=False):
+def configure(source, output, native, rep=False, *, opt_in_leaves=False):
     """Emit an include so paths inside the original TOML keep their meaning."""
     root = output.parent.parent
     if output.resolve() == source.resolve():
@@ -30,7 +30,7 @@ def configure(source, output, native, rep=False):
         raise ValueError("native source directories are required")
     if cfg.get("call_summaries", True):
         options["call_summaries"] = True
-        if cfg.get("inline_leaf", True):
+        if cfg.get("inline_leaf", not opt_in_leaves):
             options["inline_leaf"] = True
             options["inline_load_leaf"] = cfg.get("inline_load_leaf", True)
     options["flag_liveness"] = cfg.get("flag_liveness", True)
@@ -48,7 +48,10 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--native", action="append", type=Path, required=True)
     parser.add_argument("--rep-inline", action="store_true", help="requires the matching SDK runtime")
+    parser.add_argument("--opt-in-leaves", action="store_true",
+                        help="only inline when the input explicitly enables inline_leaf")
     args = parser.parse_args()
-    text = configure(args.source, args.output, args.native, args.rep_inline)
+    text = configure(args.source, args.output, args.native, args.rep_inline,
+                     opt_in_leaves=args.opt_in_leaves)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(text, encoding="utf-8")

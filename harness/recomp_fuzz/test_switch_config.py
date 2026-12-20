@@ -30,6 +30,17 @@ class SwitchConfigTest(unittest.TestCase):
             self.assertTrue(xbe[key])
         self.assertNotIn('rep_inline', xbe)
 
+    def test_opt_in_leaves(self):
+        def overlay():
+            return tomllib.loads(configure(self.source, self.out, [self.native],
+                                           opt_in_leaves=True))['xbe']
+        cfg = overlay()
+        self.assertTrue(cfg['call_summaries'])
+        self.assertNotIn('inline_leaf', cfg)
+        self.assertNotIn('inline_load_leaf', cfg)
+        self.source.write_text('[xbe]\ninline_leaf=true\n')
+        self.assertTrue(overlay()['inline_load_leaf'])
+
     def test_opt_out(self):
         self.source.write_text('[xbe]\ncall_summaries=false\nflag_liveness=false\n')
         xbe = tomllib.loads(configure(self.source, self.out, [self.native], True))['xbe']
