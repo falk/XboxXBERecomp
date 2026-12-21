@@ -48,6 +48,7 @@ constexpr uint32_t kStages = 4;
 constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still be read back
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
+constexpr auto kCacheIdle = std::chrono::seconds(10);  // after the last new pipeline the cache goes to disk
 constexpr VkFormat kSwapFormat = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr VkFormat kDepthVk = VK_FORMAT_D32_SFLOAT_S8_UINT;  // kDepthFormat
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -184,6 +185,16 @@ VkRect2D Rect(const RECT& r) {
     uint32_t w = uint32_t(std::max<LONG>(r.right - r.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(r.bottom - r.top, 0));
     return {{r.left, r.top}, {w, h}};
+}
+
+// a pipeline cache another driver or device wrote is no use here
+bool CacheMatches(const std::vector<uint8_t>& data, const VkPhysicalDeviceProperties& p) {
+    VkPipelineCacheHeaderVersionOne h;
+    if (data.size() < sizeof(h)) return false;
+    std::memcpy(&h, data.data(), sizeof(h));
+    bool same_device = h.vendorID == p.vendorID && h.deviceID == p.deviceID;
+    bool same_driver = std::memcmp(h.pipelineCacheUUID, p.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+    return h.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && same_device && same_driver;
 }
 
 bool HasExtension(const std::vector<VkExtensionProperties>& list, const char* name) {
@@ -549,6 +560,7 @@ private:
     bool PickDevice();
     bool CreateDevice();
     bool CreateLayouts();
+    void OpenPipelineCache();
     bool CreateFrames();
     void CreateQueries();
     void CreateDummies();
@@ -667,7 +679,6 @@ private:
 
     // Present, in call order, each callee right after its caller
     void FinishCapture(const Surface& front);
-    void DetectHdr();
     void ResizeSwap();
     bool CreateSwapChain(uint32_t w, uint32_t h, bool vsync, bool hdr);
     VkPresentModeKHR PresentMode(bool vsync);
@@ -684,6 +695,7 @@ private:
     void ReleaseOldTextures();
     void CountFps();
     void ApplySettings();
+    void SavePipelineCache();
 
     // reading targets back
     bool Shrink(Image& src, Image& down, uint32_t w, uint32_t h, const ShrinkOptions& o);
@@ -722,6 +734,11 @@ private:
 
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
+    // the driver's compiled pipelines, kept between runs
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::filesystem::path cache_file_;
+    uint32_t cache_unsaved_ = 0;
+    std::chrono::steady_clock::time_point cache_t_;  // the last pipeline the cache took
 
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
@@ -738,13 +755,11 @@ private:
 
     bool colorspace_ext_ = false;  // the instance can ask swap chains for HDR10
     // Windows HDR on the window's display: the swap chain is HDR10, SDR encoded as Windows shows it, rather than left
-    // to the driver, whose SDR shows darker than Direct3D's
-    ComPtr<IDXGIFactory4> factory_;
-    HMONITOR hdr_mon_ = nullptr;
-    bool hdr_display_ = false;
+    // to the driver, whose SDR shows darker than Direct3D's; HDR OUTPUT stretches the highlights
+    HdrWatch hdr_watch_;
+    HdrDisplay hdr_;
     bool hdr_want_ = false;  // the swap chain was made for a display with Windows HDR on
     bool hdr_out_ = false;   // the swap chain is HDR10
-    float paper_nits_ = kDefaultPaperNits;
     Image out_[2];  // the frame and the panel, each drawn alone before they go out together
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
@@ -779,6 +794,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> target_used_;  // target address to the frame it was last used
     std::array<UsedTarget, 4> recent_used_{};
     uint32_t recent_used_next_ = 0;
+    WriteLatch write_latch_;  // LatchTargetWrite's last look at a bound target
     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
     Target* bound_rt_ = nullptr;
@@ -847,14 +863,16 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     }
     if (!CreateInstance() || !CreateSurface(hwnd) || !PickDevice() || !CreateDevice()) return false;
     memory_.Init(physical_, device_);
-    if (!CreateLayouts() || !CreateFrames()) return false;
+    if (!CreateLayouts()) return false;
+    OpenPipelineCache();
+    if (!CreateFrames()) return false;
     // a minimized window gets its swap chain once it is back
     RECT rc;
     GetClientRect(hwnd, &rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 1));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 1));
-    DetectHdr();
-    if (!CreateSwapChain(w, h, app::Get().vsync, hdr_display_) && !minimized_) return false;
+    hdr_ = hdr_watch_.Update();
+    if (!CreateSwapChain(w, h, app::Get().vsync, hdr_.on) && !minimized_) return false;
     Begin();
     CreateQueries();
     CreateDummies();
@@ -897,6 +915,8 @@ VulkanBackend::~VulkanBackend() {
         }
         vkDestroySemaphore(device_, timeline_, nullptr);
         vkDestroyQueryPool(device_, query_pool_, nullptr);
+        SavePipelineCache();
+        vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         for (auto& [h, p] : pipelines_) vkDestroyPipeline(device_, p, nullptr);
         for (auto& [h, p] : pass_pipelines_) vkDestroyPipeline(device_, p, nullptr);
         for (auto& [h, m] : modules_) vkDestroyShaderModule(device_, m, nullptr);
@@ -1123,6 +1143,36 @@ bool VulkanBackend::CreateLayouts() {
     li.setLayoutCount = 1;
     li.pSetLayouts = &set_layout_;
     return vkCreatePipelineLayout(device_, &li, nullptr, &layout_) == VK_SUCCESS;
+}
+
+// shadercache beside the exe, one file per exe; without one every pipeline is made from nothing
+void VulkanBackend::OpenPipelineCache() {
+    std::error_code ec;
+    std::filesystem::path dir = app::ExeDir() / "shadercache";
+    std::filesystem::create_directories(dir, ec);
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    cache_file_ = dir / (std::filesystem::path(exe).stem().wstring() + L"_vulkan.bin");
+    std::vector<uint8_t> data;
+    if (FILE* f = _wfopen(cache_file_.c_str(), L"rb")) {
+        std::fseek(f, 0, SEEK_END);
+        long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        data.resize(size > 0 ? size_t(size) : 0);
+        if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+        std::fclose(f);
+    }
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (CacheMatches(data, props_)) {
+        ci.initialDataSize = data.size();
+        ci.pInitialData = data.data();
+    }
+    if (vkCreatePipelineCache(device_, &ci, nullptr, &pipeline_cache_) != VK_SUCCESS) {
+        pipeline_cache_ = VK_NULL_HANDLE;
+        LOGE("vulkan: no pipeline cache");
+        return;
+    }
+    LOGR("vulkan: pipeline cache %.1f MB", ci.initialDataSize / 1048576.0);
 }
 
 bool VulkanBackend::CreateFrames() {
@@ -1641,7 +1691,9 @@ VkPipeline VulkanBackend::CreateGraphicsPipeline(const PipelineParts& p) {
     gi.pDynamicState = &dy;
     gi.layout = layout_;
     VkPipeline out = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &out) != VK_SUCCESS) out = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gi, nullptr, &out) != VK_SUCCESS) return VK_NULL_HANDLE;
+    cache_unsaved_++;
+    cache_t_ = std::chrono::steady_clock::now();
     return out;
 }
 
@@ -1710,10 +1762,12 @@ void VulkanBackend::DrawFullScreen(VkPipeline p, const void* constants, size_t b
 
 // into the open target, which SetBlitTarget or the caller set with its viewport; src readable
 void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptions& o) {
-    VkPipeline p = EnsurePassPipeline({kBlitHlsl, "vs", "psmain", Vk(o.rtv), o.over});
+    const char* hlsl = o.colour ? BlitColourHlsl() : kBlitHlsl;
+    VkPipeline p = EnsurePassPipeline({hlsl, "vs", "psmain", Vk(o.rtv), o.over});
     if (!p) return;
-    float c[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
-                  o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
+    float c[20] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
+                   o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
+    if (o.colour) std::memcpy(c + 8, o.colour, 12 * sizeof(float));
     const VkImageView views[kStages] = {src, lut_.view};
     DrawFullScreen(p, c, sizeof(c), views);
 }
@@ -1926,7 +1980,7 @@ bool VulkanBackend::BindTargets(const State& s) {
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
-        if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
+        if (LatchTargetWrite(write_latch_, *rt)) UploadTarget(*rt, s.rt);
         rt->drawn = true;
     }
     if (ds) ds->drawn = true;
@@ -2382,10 +2436,9 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
     sd.min = lin(min) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.mag = lin(mag) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.mip = mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
-    uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
-    // forced only where the title filters across mip levels and the texture has them
-    if (aniso && lin(min) && mip && stages.levels[i] > 1 && !stages.info[i].shadow) an = aniso;
+    // OFF is off; the setting applies only where the title filters across mip levels and the texture has them
+    bool forced = aniso && lin(min) && mip && stages.levels[i] > 1 && !stages.info[i].shadow;
+    uint32_t an = forced ? aniso : 1;
     sd.aniso = std::min<uint32_t>(an, 16);
     // Direct3D's anisotropic filter is linear at every step
     if (sd.aniso > 1) {
@@ -2419,7 +2472,7 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
 void VulkanBackend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, const DrawTextures& stages,
                                                Bindings& b) {
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    bool clamp = AnyStageWraps(s) && UnitTexcoords(a) && !ProgramMovesTexcoords(s);
     uint32_t aniso = app::Get().aniso;
     for (int i = 0; i < int(kStages); i++) {
         b.views[i] = stages.view[i] ? stages.view[i] : dummy_[stages.info[i].kind].view;
@@ -2530,6 +2583,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     GuestExtent size;
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
+    if (sh.quad) FillQuadConstants(a, c);
     Bindings b{};
     if (!UploadConstants(s, sh, k, stages, size, c, b)) return;
     if (cap_.file) {
@@ -2810,22 +2864,6 @@ void VulkanBackend::FinishCapture(const Surface& front) {
     LOGR("vulkan: frame captured to %s", cap_.dir.string().c_str());
 }
 
-// a factory made before Windows HDR was switched no longer tells
-void VulkanBackend::DetectHdr() {
-    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
-    if (factory_ && mon == hdr_mon_ && factory_->IsCurrent()) return;
-    hdr_mon_ = mon;
-    if (!factory_ || !factory_->IsCurrent()) {
-        factory_.Reset();
-        CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_));
-    }
-    DXGI_OUTPUT_DESC1 desc{};
-    bool found = factory_ && FindOutput(factory_.Get(), mon, desc);
-    hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    paper_nits_ = SdrWhiteNits(mon);
-    LOGR("Display HDR: %s, SDR white %.0f nits", hdr_display_ ? "on" : "off", paper_nits_);
-}
-
 void VulkanBackend::ResizeSwap() {
     RECT rc;
     GetClientRect(static_cast<HWND>(app::Window()), &rc);
@@ -2834,9 +2872,9 @@ void VulkanBackend::ResizeSwap() {
     bool vsync = app::Get().vsync;
     minimized_ = !w || !h;
     if (minimized_) return;
-    bool same = w == bb_w_ && h == bb_h_ && vsync == vsync_ && hdr_display_ == hdr_want_;
+    bool same = w == bb_w_ && h == bb_h_ && vsync == vsync_ && hdr_.on == hdr_want_;
     if (swapchain_ && !swap_stale_ && same) return;
-    CreateSwapChain(w, h, vsync, hdr_display_);
+    CreateSwapChain(w, h, vsync, hdr_.on);
 }
 
 // the old swap chain goes once the GPU is idle; hdr: HDR10 where the window can show it, else SDR
@@ -3014,7 +3052,8 @@ bool VulkanBackend::EnsureOutTargets() {
 
 // the frame and the panel each into a target of their own, then both into the swap chain image at SDR white
 void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
-    VkPipeline p = EnsurePassPipeline({kSdrHdr10Hlsl, "vs", "psmain", bb.format});
+    const char* hlsl = app::Get().hdr_output ? kHdr10Hlsl : kSdrHdr10Hlsl;
+    VkPipeline p = EnsurePassPipeline({hlsl, "vs", "psmain", bb.format});
     if (!p) return;
     for (Image& o : out_) ClearImage(o);
     SetBlitTarget(out_[0]);
@@ -3025,14 +3064,12 @@ void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
     Transition(out_[1], kReadOnly);
     SetBlitTarget(bb);
     const VkImageView views[kStages] = {out_[0].view, out_[1].view};
-    float c[4] = {paper_nits_};
+    float c[4] = {hdr_.paper, hdr_.peak};
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
 void VulkanBackend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+    float aspect = app::FrameAspect();
     float w = float(bb_w_);
     float h = float(bb_h_);
     float vw = std::min(w, h * aspect);
@@ -3040,7 +3077,8 @@ void VulkanBackend::BlitFrame(Target& t) {
     float uv[4] = {0, 0, 1, 1};
     SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
-    Blit(t.img.view, uv, {.gamma = gamma_});
+    float rows[12];
+    Blit(t.img.view, uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
 }
 
 void VulkanBackend::RenderUi() {
@@ -3106,7 +3144,7 @@ void VulkanBackend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture(cap_);
     }
-    DetectHdr();
+    hdr_ = hdr_watch_.Update();
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
@@ -3135,6 +3173,7 @@ void VulkanBackend::Present(const Surface& front) {
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
+    if (cache_unsaved_ && std::chrono::steady_clock::now() - cache_t_ > kCacheIdle) SavePipelineCache();
 }
 
 // the slot is not reused before the caller's wait: the title runs at most one present ahead
@@ -3146,6 +3185,26 @@ void VulkanBackend::ApplySettings() {
     if (std::fabs(want - scale_) <= 1e-4f) return;
     ReleaseTargets();
     scale_ = want;
+}
+
+// the cache written whole through a temporary file, so a run killed meanwhile leaves the last one
+void VulkanBackend::SavePipelineCache() {
+    if (!pipeline_cache_ || !cache_unsaved_) return;
+    cache_unsaved_ = 0;
+    size_t size = 0;
+    if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return;
+    std::vector<uint8_t> data(size);
+    if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) return;
+    std::filesystem::path tmp = cache_file_;
+    tmp += L".tmp";
+    bool ok = false;
+    if (FILE* f = _wfopen(tmp.c_str(), L"wb")) {
+        ok = std::fwrite(data.data(), 1, size, f) == size;
+        ok = std::fclose(f) == 0 && ok;
+    }
+    if (ok && MoveFileExW(tmp.c_str(), cache_file_.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+    DeleteFileW(tmp.c_str());
+    LOGE("vulkan: pipeline cache not saved");
 }
 
 // filters src into down, a w x h BGRA image made on first use, left as a copy source

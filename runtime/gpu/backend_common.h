@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3dcommon.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 
 #include <chrono>
 #include <cstdint>
@@ -133,12 +134,19 @@ struct BlitOptions {
     float mul = 1;            // colour scale
     DXGI_FORMAT rtv = kBgra;  // the target's format
     bool over = false;        // premultiplied over the target, which keeps its alpha
+    const float* colour = nullptr;  // FrameColour's rows, then through BlitColourHlsl
 };
 
 // the last targets EnsureTarget and FindTarget marked used, so target_used_ is written once a frame each
 struct UsedTarget {
     uint32_t data = 0;
     uint64_t frame = UINT64_MAX;
+};
+
+// the target LatchTargetWrite last looked at, and DirtyMarks then
+struct WriteLatch {
+    const TargetBase* target = nullptr;
+    uint64_t marks = 0;
 };
 
 // a draw's shaders: what they are made from, their cache keys, the hashes Compile returned and the compiled blobs
@@ -180,7 +188,7 @@ constexpr float kUpscaledMin = 1.01f;  // host texels per console texel past rou
 
 // a P8 texture's palette: its colours, their address (part of the texture's key) and their hash, all 0 without one
 struct StagePalette {
-    uint32_t colours[256] = {};
+    const uint32_t* colours = nullptr;
     uint32_t va = 0;
     uint64_t hash = 0;
 };
@@ -246,6 +254,8 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
 uint64_t MemSig(uint32_t data, uint32_t total);
 bool Changed(const TargetBase& t);
 bool LatchCpuWrite(TargetBase& t);
+// LatchCpuWrite for the target a draw binds: skipped while it is the same one with no lock since
+bool LatchTargetWrite(WriteLatch& latch, TargetBase& t);
 std::vector<uint8_t> LatchCpuChanges(TargetBase& t);
 uint64_t TargetMapKey(uint32_t data, bool depth);
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
@@ -261,6 +271,7 @@ void KeyBlend(const State& s, PsoKey& k);
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k);
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
 bool UnitTexcoords(const Assembled& a);
+void FillQuadConstants(const Assembled& a, DrawConstants& c);
 bool AnyStageWraps(const State& s);
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
 bool SpriteOnStage3(const State& s, uint32_t prim);
@@ -291,6 +302,7 @@ struct CaptureLog {
     uint32_t i = 0;   // the next line's number
     uint32_t rt = 0;  // surface data of the target the frame is drawing to
     std::unordered_set<uint32_t> seen;     // textures saved
+    std::unordered_set<uint32_t> levels;   // textures whose lower levels were saved
     std::unordered_set<uint64_t> shaders;  // shaders written
 };
 // a draw as its capture line has it: ds the depth surface bound, 0 without
@@ -310,5 +322,25 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
 // the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
+
+// HDR10 output: a display with Windows HDR on, its peak and SDR white in nits
+struct HdrDisplay {
+    bool on = false;
+    float peak = 1000;
+    float paper = kDefaultPaperNits;
+};
+// the window's display, looked up again when the window moves to another or Windows switches HDR; render thread
+class HdrWatch {
+public:
+    const HdrDisplay& Update();
+
+private:
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory_;  // one made before Windows HDR was switched no longer tells
+    HMONITOR mon_ = nullptr;
+    HdrDisplay display_;
+};
+bool HdrOn();  // any thread: what the last look up found
+// GameInfo::frame_colour as three float4 rows, w 1; false leaves rows as they were
+bool FrameColour(float rows[12]);
 
 }  // namespace gpu

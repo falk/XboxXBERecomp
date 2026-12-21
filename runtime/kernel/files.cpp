@@ -984,6 +984,8 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             break;
         case 19:  // allocation: only a size below the end of file cuts it
         case 20:  // end of file
+            // as on the console a read only handle is refused (SetEndOfFile after reading a save)
+            if (!f->writable) return kAccessDenied;
             if (f->fp) {
                 std::lock_guard<std::mutex> lock(f->Io());
                 f->FlushWrites();
