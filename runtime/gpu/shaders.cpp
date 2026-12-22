@@ -651,7 +651,27 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     if (s.ps) {
         k.programmable = 1;
         // SetPixelShader loads the definition into the combiner registers, a title may then write them itself
+#ifdef __SWITCH__
+        // the Switch ports' render thread is sent the definition but not these registers: read it as the same words
+        const uint32_t* d = s.ps->def;
+        auto reg = [&](uint32_t method) {
+            if (method >= kMPsAlphaInputs && method < kMPsAlphaInputs + 32) return d[(method - kMPsAlphaInputs) / 4];
+            if (method >= kMPsAlphaOutputs && method < kMPsAlphaOutputs + 32) return d[26 + (method - kMPsAlphaOutputs) / 4];
+            if (method >= kMPsRgbInputs && method < kMPsRgbInputs + 32) return d[34 + (method - kMPsRgbInputs) / 4];
+            if (method >= kMPsRgbOutputs && method < kMPsRgbOutputs + 32) return d[45 + (method - kMPsRgbOutputs) / 4];
+            switch (method) {
+                case kMPsFinalAbcd: return d[8];
+                case kMPsFinalEfgh: return d[9];
+                case kMPsCompareMode: return d[42];
+                case kMPsCombinerCount: return d[53];
+                case kMPsDotMapping: return d[55];
+                case kMPsInputTexture: return d[56];
+                default: return 0u;
+            }
+        };
+#else
         auto reg = [&](uint32_t method) { return s.simple[method >> 2]; };
+#endif
         k.count = reg(kMPsCombinerCount);
         uint32_t stages = std::min<uint32_t>(k.count & 0xFF, 8);
         for (uint32_t i = 0; i < stages; i++) {
