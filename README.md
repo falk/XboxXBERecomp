@@ -49,21 +49,11 @@ Supply `hot_functions` to group profiled code into separate partitions.
 [Register passing](tools/recomp/LIVE_GPRS.md) is a separate experiment
 that requires a baseline link and a verified list of weak aliases.
 
-The Switch configuration helper enables [short leaf calls](tools/recomp/INLINE_LEAF.md)
-when leaf inlining is enabled. The [stack postprocessor](tools/recomp/STACK_FOLD.md)
-and automatic caller selection are separate experiments. To evaluate the latter,
-run the following from the SDK with devkitA64 and Clang installed.
-
-```sh
-python3 tools/recomp/a57_select.py build/recomp/xbe_recomp path/to/config/game.toml \
-    path/to/default.xbe build/selected --xdk "$PWD/xdk"
-```
-
-The selector compares generated A57 assembly for register retention, counted
-loops and indirect calls. It requires a configuration with call summaries for
-summary-based changes. Time a normal build and the candidate on hardware before
-adopting it. In two Crimson Skies tutorial runs per build, the combined short
-leaf and selection experiment increased mean title time from 5.40 to 5.50 ms.
+The Switch configuration helper uses [leaf inlining](tools/recomp/INLINE_LEAF.md).
+The [stack postprocessor](tools/recomp/STACK_FOLD.md) remains optional.
+The combined extended leaf and automatic caller selection experiment increased
+mean title time from 5.40 to 5.50 ms across two Crimson Skies tutorial runs per
+build on the Lite. It was removed. The comparison did not isolate either pass.
 
 BLACK, Chaos Theory and Burnout 3 use the shared Switch runtime.
 Sequential disc-folder reads from 32 to 256 KiB can use 512 KiB of read-ahead

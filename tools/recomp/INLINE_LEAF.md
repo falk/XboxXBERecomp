@@ -18,13 +18,6 @@ operand using a 32-bit DS or SS address. It requires both options above.
 The load uses the ordinary guest memory accessor, including for indexed and
 stack-relative addresses. Segment-specific FS and GS loads stay out of line.
 
-With `inline_short_leaf = true` and `inline_leaf = true`, the emitter accepts
-up to two contiguous operations before RET. It additionally allows 32-bit LEA
-and, when `inline_load_leaf` is enabled, MOVZX/MOVSX from 8- or 16-bit memory.
-Each operation must write a 32-bit GPR other than ESP. The second may read
-the first result. Rejection of either operation retains the whole call.
-No stores, flag-changing operations or new indirect targets are inferred.
-
 For a Switch build, generate a separate overlay with Python 3.11 or newer.
 Place it one directory below the project root and list every native source tree.
 
@@ -33,17 +26,17 @@ python3 tools/recomp/switch_config.py config/game.toml out/game.toml --native sr
 ```
 
 The overlay includes the original TOML, clears the desktop library, and enables
-summaries, all three leaf options and flag liveness unless disabled in the source
+summaries, both leaf modes and flag liveness unless disabled in the source
 [xbe] table. Pass `--rep-inline` with a runtime that supports inline REP.
 For games where inlining costs frame time, pass `--opt-in-leaves`. This keeps
-leaf inlining off unless the source config sets `inline_leaf = true`.
-Set `inline_short_leaf = false` to restore the previous leaf selection.
+both leaf modes off unless the source config sets `inline_leaf = true`.
 Regenerate before checking the build cache. Its input hash covers the source
 TOML and native sources. Track other included TOMLs and the compiler separately.
 
-The substitution follows the caller’s existing push or proven return-PC
-elision. Reads of ESP see the callee-entry value. Return advances ESP by
-exactly `4 + ret immediate`. Guarded calls still set `last_icall`,
+The guest CALL still stores its actual return address at the decremented guest
+ESP. MOV executes after that store, so reading ESP sees the callee-entry value.
+The emitted return advances ESP by exactly `4 + ret immediate`. The guest stack
+write remains observable after the call. Guarded calls still set `last_icall`,
 retain diagnostic target counting if enabled, and use normal dispatch when
 the target differs. No calling convention or profile-derived preservation
 assumption is used. The original callee remains emitted and callable.
@@ -59,8 +52,7 @@ cleanup sizes, a bare return, and rejected instruction forms. It compares full
 context and memory for direct calls and guarded matching/mismatching/fallback
 targets, including deliberately modified host/excluded callees. It also checks
 malformed options and the summary dependency. The extended fixture includes indexed and stack-relative loads and runs
-18,240 comparisons per configuration. Add `--host-stack` to exercise
-disp_fold, host_stack and elide_return_pc together.
+15,040 comparisons.
 
 Static Cortex-A57/O2 probes of all changed callers (not frame-time measurements):
 

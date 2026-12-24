@@ -26,10 +26,11 @@ class SwitchConfigTest(unittest.TestCase):
         self.assertEqual(cfg['includes'], ['../config/game.toml'])
         xbe = cfg['xbe']
         self.assertEqual(xbe['native_sources'], ['game code'])
-        for key in ('call_summaries', 'inline_leaf', 'inline_load_leaf', 'inline_short_leaf', 'flag_liveness'):
+        for key in ('call_summaries', 'inline_leaf', 'inline_load_leaf', 'flag_liveness'):
             self.assertTrue(xbe[key])
         self.assertTrue(xbe['inline_ftol'])
         self.assertNotIn('rep_inline', xbe)
+        self.assertNotIn('inline_short_leaf', xbe)
 
     def test_opt_in_leaves(self):
         def overlay():
@@ -41,12 +42,6 @@ class SwitchConfigTest(unittest.TestCase):
         self.assertNotIn('inline_load_leaf', cfg)
         self.source.write_text('[xbe]\ninline_leaf=true\n')
         self.assertTrue(overlay()['inline_load_leaf'])
-
-    def test_short_leaf_opt_out(self):
-        self.source.write_text('[xbe]\ninline_short_leaf=false\n')
-        cfg = tomllib.loads(configure(self.source, self.out, [self.native]))['xbe']
-        self.assertTrue(cfg['inline_leaf'])
-        self.assertFalse(cfg['inline_short_leaf'])
 
     def test_opt_out(self):
         self.source.write_text('[xbe]\ncall_summaries=false\nflag_liveness=false\ninline_ftol=false\n')

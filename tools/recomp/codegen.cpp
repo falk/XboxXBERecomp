@@ -161,52 +161,6 @@ void CodeGen::Unimpl(uint32_t va, const ZydisDecodedInstruction& in, const Zydis
     Line(Fmt("\tx86_trap(ctx, 0x%X, \"unimplemented: %s\");", va, esc.c_str()));
 }
 
-// Only a candidate. The runtime load and miss path must survive even for
-// read-only image sections (relocation, patches and imported pointers).
-uint32_t CodeGen::SlotTarget(const ZydisDecodedOperand& op) const {
-    if (!an_.cfg.auto_icalls || !an_.cfg.AutoAllowed(entry_) || op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.size != 32 ||
-        op.mem.type != ZYDIS_MEMOP_TYPE_MEM || op.mem.segment != ZYDIS_REGISTER_DS ||
-        op.mem.base != ZYDIS_REGISTER_NONE || op.mem.index != ZYDIS_REGISTER_NONE) return 0;
-    const uint32_t slot = uint32_t(op.mem.disp.value);
-    const auto* section = an_.img.SectionAt(slot);
-    uint32_t target;
-    if (!section || section->rsize < 4 || slot - section->va > section->rsize - 4 ||
-        !an_.img.Read32(slot, target) || !target || !an_.functions.count(target) ||
-        an_.continuations.count(target) || !CallSummary(target)) return 0;
-    return target;
-}
-
-// DEC r32 / JNZ terminates even for an initial zero (unsigned wrap).
-// Only admit straight-line register arithmetic that never writes the counter.
-// Keep barriers for all guest memory, hooks, nested branches and spin loops.
-bool CodeGen::CountedLoop(uint32_t first, uint32_t branch) const {
-    if (first >= branch || branch - first > 64 || !body_set_.count(first)) return false;
-    std::set<ZydisRegister> written;
-    for (uint32_t pc = first; pc < branch;) {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!body_set_.count(pc) || an_.cfg.hooks.count(pc) || an_.cfg.inlines.count(pc) ||
-            !an_.Decode(pc, ins, ops) || !ins.length || ins.length > branch - pc ||
-            !ins.operand_count_visible || ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
-            ops[0].size != 32 || !Reg32Name(ops[0].reg.value) || ops[0].reg.value == ZYDIS_REGISTER_ESP)
-            return false;
-        pc += ins.length;
-        if (pc == branch)
-            return ins.mnemonic == ZYDIS_MNEMONIC_DEC && !written.count(ops[0].reg.value);
-        switch (ins.mnemonic) {
-            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB:
-            case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
-            case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: break;
-            default: return false;
-        }
-        for (unsigned j = 1; j < ins.operand_count_visible; ++j)
-            if (ops[j].type != ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                (ops[j].type != ZYDIS_OPERAND_TYPE_REGISTER || !Reg32Name(ops[j].reg.value))) return false;
-        written.insert(ops[0].reg.value);
-    }
-    return false;
-}
-
 std::string CodeGen::Target(uint32_t t) {
     if (body_set_.count(t) && t != entry_) {
         labels_.insert(t);
@@ -245,7 +199,7 @@ std::string CodeGen::InlineLeaf(uint32_t target) {
     // SEH, continuations and explicit exceptions must keep their actual call.
     if (!an_.cfg.inline_leaf || !CallSummary(target)) return "";
     auto body = an_.Body(target);
-    if (body.empty() || body.size() > (an_.cfg.inline_short_leaf ? 3u : 2u) || body.front() != target) return "";
+    if (body.empty() || body.size() > 2 || body.front() != target) return "";
     ZydisDecodedInstruction ret;
     ZydisDecodedOperand rops[ZYDIS_MAX_OPERAND_COUNT];
     if (!an_.Decode(body.back(), ret, rops) || ret.mnemonic != ZYDIS_MNEMONIC_RET) return "";
@@ -255,40 +209,28 @@ std::string CodeGen::InlineLeaf(uint32_t target) {
         cleanup += uint32_t(rops[0].imm.value.u);
     }
     std::string code;
-    // Build the whole substitution before emitting anything. A second operation
-    // may use the first result, so keep each assignment in guest order.
-    for (size_t i = 0; i + 1 < body.size(); ++i) {
-        ZydisDecodedInstruction ins;
+    if (body.size() == 2) {
+        ZydisDecodedInstruction mov;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!an_.Decode(body[i], ins, ops) || body[i] + ins.length != body[i + 1] ||
-            ins.operand_count_visible != 2 || ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
-            ops[0].size != 32 || !Reg32Name(ops[0].reg.value) || ops[0].reg.value == ZYDIS_REGISTER_ESP)
-            return "";
-        const auto& src = ops[1];
-        const bool lea = ins.mnemonic == ZYDIS_MNEMONIC_LEA;
-        const bool extend = ins.mnemonic == ZYDIS_MNEMONIC_MOVZX || ins.mnemonic == ZYDIS_MNEMONIC_MOVSX;
-        if (ins.mnemonic != ZYDIS_MNEMONIC_MOV &&
-            (!an_.cfg.inline_short_leaf || (!lea && !extend) || src.type != ZYDIS_OPERAND_TYPE_MEMORY))
-            return "";
-        std::string value;
-        if (src.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            if ((!lea && !an_.cfg.inline_load_leaf) || ins.address_width != 32 ||
-                (extend ? (src.size != 8 && src.size != 16) : src.size != 32) ||
-                src.mem.type != (lea ? ZYDIS_MEMOP_TYPE_AGEN : ZYDIS_MEMOP_TYPE_MEM) ||
+        if (!an_.Decode(target, mov, ops) || mov.mnemonic != ZYDIS_MNEMONIC_MOV ||
+            mov.operand_count_visible != 2 || target + mov.length != body.back() ||
+            ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size != 32 ||
+            !Reg32Name(ops[0].reg.value) || ops[0].reg.value == ZYDIS_REGISTER_ESP) return "";
+        std::string ea;
+        if (ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            // Use the ordinary guest memory operation after the caller pushes
+            // the return PC. In particular [esp] must observe that new word.
+            const auto& src = ops[1];
+            if (!an_.cfg.inline_load_leaf || mov.address_width != 32 || src.size != 32 ||
+                src.mem.type != ZYDIS_MEMOP_TYPE_MEM ||
                 (src.mem.segment != ZYDIS_REGISTER_DS && src.mem.segment != ZYDIS_REGISTER_SS) ||
                 (src.mem.base != ZYDIS_REGISTER_NONE && !Reg32Name(src.mem.base)) ||
                 (src.mem.index != ZYDIS_REGISTER_NONE && !Reg32Name(src.mem.index))) return "";
-            // LEA wraps at guest width without dereferencing. Real loads must
-            // use the ordinary accessor, including for the pushed PC at [esp].
-            value = lea ? AddrExpr(src, false) : Read(src, AddrExpr(src));
-            if (extend)
-                value = "(uint32_t)(" + CType(src.size, ins.mnemonic == ZYDIS_MNEMONIC_MOVSX) + ")(" + value + ")";
-        } else {
-            if (src.size != 32 || (src.type != ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                (src.type != ZYDIS_OPERAND_TYPE_REGISTER || !Reg32Name(src.reg.value)))) return "";
-            value = Read(src, "");
-        }
-        code += Write(ops[0], "", value) + " ";
+            ea = AddrExpr(src);
+        } else if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (ops[1].size != 32 || !Reg32Name(ops[1].reg.value)) return "";
+        } else if (ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || ops[1].size != 32) return "";
+        code = Write(ops[0], "", Read(ops[1], ea)) + " ";
     }
     ++inline_leaf_calls_;
     return code + Fmt("ctx.esp += %uu;", cleanup);
@@ -433,16 +375,12 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 Line(Fmt("\t%sX86_PUSH32(0x%Xu); x86_kernel(ctx, base, %u);", xout.c_str(), next, ord & 0x7FFFFFFF));
             } else {
                 std::string ea = ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? AddrExpr(ops[0]) : "";
-                auto hint = an_.cfg.icall_targets.find(va);
-                const bool inferred = hint == an_.cfg.icall_targets.end();
-                const uint32_t expected = inferred ? SlotTarget(ops[0]) : hint->second;
-                if (expected) {
-                    if (inferred) ++auto_guards_;
+                if (auto hint = an_.cfg.icall_targets.find(va); hint != an_.cfg.icall_targets.end()) {
                     std::string record = an_.cfg.icall_profile ? Fmt("x86_icall_profile_record(0x%Xu, t); ", va) : "";
-                    std::string leaf = InlineLeaf(expected);
-                    std::string invoke = leaf.empty() ? FuncName(expected) + "(ctx, base);" : leaf;
+                    std::string leaf = InlineLeaf(hint->second);
+                    std::string invoke = leaf.empty() ? FuncName(hint->second) + "(ctx, base);" : leaf;
                     Line(Fmt("\t{ uint32_t t = %s; %sX86_PUSH32(0x%Xu); if (t == 0x%Xu) [[likely]] { %sctx.last_icall = t; %s } else { %s; } }",
-                             Read(ops[0], ea).c_str(), xout.c_str(), next, expected, record.c_str(),
+                             Read(ops[0], ea).c_str(), xout.c_str(), next, hint->second, record.c_str(),
                              invoke.c_str(), IcallSite("t", va).c_str()));
                     ++guarded_calls_;
                 } else {
@@ -509,13 +447,7 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
     if (in.meta.category == ZYDIS_CATEGORY_COND_BR) {
         uint32_t t = uint32_t(next + ops[0].imm.value.s);
         std::string c = Cond(m);
-        bool barrier = t <= va;
-        if (barrier && an_.cfg.auto_loops && an_.cfg.AutoAllowed(entry_) && m == ZYDIS_MNEMONIC_JNZ &&
-            !an_.cfg.hooks.count(va) && !an_.cfg.inlines.count(va) && CountedLoop(t, va)) {
-            ++counted_loops_;
-            barrier = false;
-        }
-        Line(Fmt("\tif (%s) { %s%s }", c.c_str(), barrier ? "X86_BARRIER(); " : "", Target(t).c_str()));
+        Line(Fmt("\tif (%s) { %s%s }", c.c_str(), t <= va ? "X86_BARRIER(); " : "", Target(t).c_str()));
         pending_.valid = false;
         return;
     }

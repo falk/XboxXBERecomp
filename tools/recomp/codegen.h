@@ -71,9 +71,6 @@ private:
     int ret_bytes_ = -1;
     size_t icache_n_ = 0;  // cache words of the partition being emitted (icall_cache)
     size_t guarded_calls_ = 0;
-    size_t auto_guards_ = 0, counted_loops_ = 0;
-    bool CountedLoop(uint32_t first, uint32_t branch) const;
-    uint32_t SlotTarget(const ZydisDecodedOperand& op) const;
 
     // Static x87 stack (codegen_x87.cpp): in a function where the stack depth relative to entry is known at every
     // instruction, st(i) is a local double (x87_fN, N the ring slot relative to the base x87_T) and the control word
