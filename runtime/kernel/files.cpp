@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -187,7 +188,8 @@ fs::path MatchCase(const fs::path& dir, const std::vector<std::string>& parts) {
 // The handles keep positions of their own; the stream's lock keeps a seek and its transfer together.
 // Horizon's fs service answers each request in about the time a 64 KB read takes, and newlib's own buffer cannot
 // help (its seek within the buffer misreads sdmc:'s block size of 0): the file layer keeps its own. A shared read
-// only stream caches 64 KB around the last small read; a file open for writing gathers consecutive small writes.
+// only stream caches 64 KB around the last small read. Sequential disc reads can use a larger window.
+// A file open for writing gathers consecutive small writes.
 constexpr size_t kReadCache = 64 * 1024, kWriteGather = 256 * 1024, kSmallTransfer = 32 * 1024;
 #ifdef __SWITCH__
 constexpr bool kCacheReads = true;  // no other handle writes a file a stream reads: the fs service refuses that open
@@ -206,12 +208,23 @@ bool TraceWrites() {
     return on;
 }
 
+// Keep the extra memory bounded even for titles holding hundreds of banks open.
+constexpr size_t kReadAhead = 512 * 1024;
+constexpr unsigned kMaxWindows = 8;
+std::atomic<unsigned> g_windows{0};
+
 struct Stream {
     FILE* fp = nullptr;
     std::mutex io;
     std::vector<uint8_t> cache;  // the file's bytes from cache_at, under io
     uint64_t cache_at = 0;
+    uint64_t next_read = UINT64_MAX;
+    std::unique_ptr<uint8_t[]> window;
+    uint64_t window_at = 0;
+    size_t valid = 0;
+    bool window_eof = false;
     ~Stream() {
+        if (window) --g_windows;
         if (fp) std::fclose(fp);
     }
 };
@@ -853,6 +866,44 @@ static size_t CachedRead(Stream& s, uint64_t pos, void* dst, size_t len) {
     return have;
 }
 
+// Called under Stream::io on immutable disc files only. Keep the first large request and random
+// misses on the normal path. The heap window also serves as the IPC buffer for the FS service.
+static size_t DiscRead(Stream& s, uint64_t pos, void* dst, size_t len) {
+    bool sequential = pos == s.next_read;
+    s.next_read = pos + len;
+    if (pos >= s.window_at && pos - s.window_at < s.valid) {
+        size_t offset = size_t(pos - s.window_at);
+        size_t have = std::min(len, s.valid - offset);
+        if (have == len || s.window_eof) {
+            std::memcpy(dst, s.window.get() + offset, have);
+            return have;
+        }
+    }
+    if (len < kSmallTransfer) return CachedRead(s, pos, dst, len);
+    if (sequential && len <= kReadAhead / 2) {
+        if (!s.window) {
+            if (g_windows.fetch_add(1) < kMaxWindows)
+                s.window.reset(new (std::nothrow) uint8_t[kReadAhead]);
+            if (!s.window) --g_windows;
+        }
+        if (s.window) {
+            Seek(s.fp, pos);
+            s.window_at = pos;
+            // Read a whole number of requests. A final short request can then use the cached tail.
+            size_t want = kReadAhead / len * len;
+            s.valid = std::fread(s.window.get(), 1, want, s.fp);
+            s.window_eof = s.valid < want && std::feof(s.fp) && !std::ferror(s.fp);
+            ++g_fs_requests;
+            size_t got = std::min(len, s.valid);
+            std::memcpy(dst, s.window.get(), got);
+            return got;
+        }
+    }
+    Seek(s.fp, pos);
+    ++g_fs_requests;
+    return mem::FileRead(dst, len, s.fp);
+}
+
 // a write: gathered when small and following the gathered ones, else (and when the gather is full) to the host;
 // caller holds the file's lock
 static size_t Write(File& f, uint64_t pos, const void* src, size_t len) {
@@ -898,6 +949,8 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
             done = MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk);
         } else if (write) {
             done = Write(*f, pos + n, HostPtr(at), chunk);
+        } else if (kCacheReads && f->stream && f->cdrom) {
+            done = DiscRead(*f->stream, pos + n, HostPtr(at), chunk);
         } else if (kCacheReads && f->stream && chunk < kSmallTransfer) {
             done = CachedRead(*f->stream, pos + n, HostPtr(at), chunk);
         } else {
