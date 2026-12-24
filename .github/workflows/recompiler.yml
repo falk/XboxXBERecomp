@@ -19,6 +19,13 @@ jobs:
       - run: cmake -S tools/recomp -B build/recomp -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build/recomp --parallel 2
       - run: ctest --test-dir build/recomp --output-on-failure
+      - name: Check GPU state, disc reads and XNet
+        run: |
+          bash tests/gpu_state.sh
+          bash tests/disc_read.sh
+          bash tests/xnet_recv.sh
+      - name: Check optional Rust stack optimization
+        run: bash harness/recomp_fuzz/test_stack_fold.sh
       - name: Check indirect calls, inlining and register state
         run: |
           tool="$PWD/build/recomp/xbe_recomp"
