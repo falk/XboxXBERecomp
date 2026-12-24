@@ -32,6 +32,7 @@ def configure(source, output, native, rep=False, *, opt_in_leaves=False, host_st
         options["call_summaries"] = True
         if cfg.get("inline_leaf", not opt_in_leaves):
             options["inline_leaf"] = True
+            options["inline_short_leaf"] = cfg.get("inline_short_leaf", True)
             options["inline_load_leaf"] = cfg.get("inline_load_leaf", True)
     options["flag_liveness"] = cfg.get("flag_liveness", True)
     if rep:

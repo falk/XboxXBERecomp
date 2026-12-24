@@ -18,6 +18,12 @@ target_link_libraries(xbe_recomp PRIVATE Zydis tomlplusplus::tomlplusplus)
 include(CTest)
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME a57_select COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_a57_select.py)
+    add_test(NAME a57_generated COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_icall_target.py
+        --automatic --host-stack --tool $<TARGET_FILE:xbe_recomp>
+        --out ${CMAKE_CURRENT_BINARY_DIR}/a57_generated --cxx ${CMAKE_CXX_COMPILER})
     add_test(NAME switch_samples COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_switch_samples.py)
     add_test(NAME live_gprs COMMAND ${Python3_EXECUTABLE}

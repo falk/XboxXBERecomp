@@ -16,7 +16,8 @@ This tool was originally created for porting [Tom Clancy's Splinter Cell: Double
 ## Switch SDK
 
 Use `main` for Switch development. It contains the Cortex-A57 work and the
-shared runtime. Each port pins a tested commit in `switch/tools/recompiler.cmake`.
+shared runtime. The four CMake ports pin the generator in `switch/tools/recompiler.cmake`.
+The optional SSX 3 backend tracks its revision in `tools/xbe/sdk.rev`.
 Merge [upstream](https://github.com/TGP482/XboxXBERecomp) into `main` with
 a merge commit to preserve both histories. Run the generator tests and
 rebuild all four Switch ports before updating their pins. Check gameplay
@@ -48,7 +49,26 @@ Supply `hot_functions` to group profiled code into separate partitions.
 [Register passing](tools/recomp/LIVE_GPRS.md) is a separate experiment
 that requires a baseline link and a verified list of weak aliases.
 
+The Switch configuration helper enables [short leaf calls](tools/recomp/INLINE_LEAF.md)
+when leaf inlining is enabled. The [stack postprocessor](tools/recomp/STACK_FOLD.md)
+and automatic caller selection are separate experiments. To evaluate the latter,
+run the following from the SDK with devkitA64 and Clang installed.
+
+```sh
+python3 tools/recomp/a57_select.py build/recomp/xbe_recomp path/to/config/game.toml \
+    path/to/default.xbe build/selected --xdk "$PWD/xdk"
+```
+
+The selector compares generated A57 assembly for register retention, counted
+loops and indirect calls. It requires a configuration with call summaries for
+summary-based changes. Time a normal build and the candidate on hardware before
+adopting it. In two Crimson Skies tutorial runs per build, the combined short
+leaf and selection experiment increased mean title time from 5.40 to 5.50 ms.
+
 BLACK, Chaos Theory and Burnout 3 use the shared Switch runtime.
+Sequential disc-folder reads from 32 to 256 KiB can use 512 KiB of read-ahead
+per open stream, capped at eight windows. Writable files and saves use their
+existing paths. Run `bash tests/disc_read.sh` for the host regression test.
 Crimson Skies uses this generator with its port-specific runtime. Its
 configuration uses `setjmp` for repeated continuations and trusted
 `[[inline]]` statements for read-only prefetch hints. These statements

@@ -79,6 +79,7 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //     only those it may change (interprocedural summaries, summary.cpp)
 //   [xbe] summary_exceptions = [function, ...]  force full incoming call synchronization for these entries;
 //     entries must be discovered functions. Included lists are combined. Existing native/SEH exclusions remain.
+//   [xbe] inline_short_leaf = true  allow two operations, LEA and extending loads (requires inline_leaf)
 //   [xbe] inline_load_leaf = true  allow a single 32-bit MOV from memory (requires inline_leaf)
 //   [xbe] inline_leaf = true  inline exact ret / 32-bit GPR mov+ret leaves (requires call_summaries)
 //   [xbe] call_keep_gprs = true or [caller, ...]  keep GPR locals that a direct callee is proven to preserve;
@@ -146,7 +147,8 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if (auto v = t["xbe"]["named"].value<bool>()) cfg.named = *v;
     if (auto v = t["xbe"]["disp_fold"].value<bool>()) cfg.disp_fold = *v;
     for (auto [name, option] : {std::pair{"host_stack", &cfg.host_stack}, {"elide_return_pc", &cfg.elide_return_pc},
-                                {"inline_ftol", &cfg.inline_ftol}})
+                                {"auto_keep_gprs", &cfg.auto_keep_gprs}, {"auto_loops", &cfg.auto_loops},
+                                {"auto_icalls", &cfg.auto_icalls}, {"inline_ftol", &cfg.inline_ftol}})
         if (auto node = t["xbe"][name]) {
             auto v = node.value<bool>();
             if (!v) {
@@ -237,6 +239,14 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         }
         cfg.inline_leaf = *value;
     }
+    if (auto node = t["xbe"]["inline_short_leaf"]) {
+        auto value = node.value<bool>();
+        if (!value) {
+            std::fprintf(stderr, "%s: [xbe] inline_short_leaf: expected a bool\n", path.string().c_str());
+            return false;
+        }
+        cfg.inline_short_leaf = *value;
+    }
     if (auto node = t["xbe"]["inline_load_leaf"]) {
         auto value = node.value<bool>();
         if (!value) {
@@ -263,6 +273,23 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if ((cfg.live_extended || cfg.live_stack) && cfg.live_gprs.empty()) {
         std::fprintf(stderr, "live_extended and live_stack require live_gprs\n");
         return false;
+    }
+    if (auto selected = t["xbe"]["auto_callers"]) {
+        auto list = selected.as_array();
+        if (!list) {
+            std::fprintf(stderr, "%s: auto_callers requires an address array\n", path.string().c_str());
+            return false;
+        }
+        cfg.restrict_auto = true;
+        cfg.auto_callers.clear();
+        for (const auto& item : *list) {
+            auto address = item.value<int64_t>();
+            if (!address || *address < 0 || uint64_t(*address) > UINT32_MAX) {
+                std::fprintf(stderr, "%s: invalid auto_callers address\n", path.string().c_str());
+                return false;
+            }
+            cfg.auto_callers.insert(uint32_t(*address));
+        }
     }
     if (auto keep = t["xbe"]["call_keep_gprs"]) {
         if (auto v = keep.value<bool>()) cfg.call_keep_gprs = *v;
@@ -468,21 +495,26 @@ static bool CheckOverrides(const Analysis& an) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args;
-    fs::path xdk_dir;
+    fs::path xdk_dir, overlay;
     bool usage = false, x87_dynamic = false;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--x87-dynamic")) x87_dynamic = true;
+        else if (!std::strcmp(argv[i], "--overlay")) {
+            if (++i < argc) overlay = argv[i];
+            else usage = true;
+        }
         else if (std::strcmp(argv[i], "--xdk")) args.push_back(argv[i]);
         else if (++i < argc) xdk_dir = argv[i];
         else usage = true;
     }
     if (args.empty() || usage) {
-        std::fprintf(stderr, "usage: xbe_recomp <config.toml> [xbe override] [out override] [--xdk <SDK xdk folder>] [--x87-dynamic]\n");
+        std::fprintf(stderr, "usage: xbe_recomp <config.toml> [xbe override] [out override] [--xdk <SDK xdk folder>] [--x87-dynamic] [--overlay file.toml]\n");
         return 1;
     }
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    if (!overlay.empty() && !LoadConfig(overlay, cfg, xdk_dir)) return 1;
     // Dependencies apply to the final merged configuration, not each include
     // before its parent has supplied or overridden related options.
     if (cfg.icall_profile && !cfg.icall_cache) {
@@ -511,6 +543,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s: %s is in both [symbols] and [names]\n", args[0].c_str(), name.c_str());
             return 1;
         }
+    if (cfg.inline_short_leaf && !cfg.inline_leaf) {
+        std::fprintf(stderr, "%s: [xbe] inline_short_leaf requires inline_leaf\n", cfg_path.string().c_str());
+        return 1;
+    }
     if (cfg.inline_load_leaf && !cfg.inline_leaf) {
         std::fprintf(stderr, "%s: [xbe] inline_load_leaf requires inline_leaf\n", cfg_path.string().c_str());
         return 1;

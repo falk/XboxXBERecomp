@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate original MOV/RET leaves and compare full state across direct/guarded calls."""
+"""Generate original short leaves and compare full state across direct/guarded calls."""
 import argparse
 from pathlib import Path
 import re
@@ -13,6 +13,7 @@ p.add_argument('--out', type=Path, required=True)
 p.add_argument('--cxx', default='/usr/bin/c++')
 p.add_argument('--runner', default='')
 p.add_argument('--sanitize', action='store_true')
+p.add_argument('--host-stack', action='store_true')
 a = p.parse_args()
 out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
 # Every GPR source, every non-ESP destination, and representative immediates.
@@ -25,6 +26,15 @@ leaves += [(b'', True), (b'\x66\x89\xC8', False),
            (b'\x8B\x0D\x01\x10\x03\x00', True),
            (b'\x8B\x54\x24\x01', True), (b'\x8B\x49\x04', True),
            (b'\x8B\x14\x81', True), (b'\x64\x8B\x01', False), (b'\x83\xC0\x01', False)]
+legacy_count = len(leaves)
+# Dependent assignments, scaled and wrapping LEA, signed/unsigned unaligned
+# loads, stack aliases, and a second operation that must reject the whole leaf.
+leaves += [(bytes.fromhex(x), True) for x in (
+    "8b410489c2", "8d4104", "0fb601", "0fbf01", "0fbe01", "0fb701",
+    "8d51048b02", "8b44240489c1", "8d4481fc", "8d40fc", "89e28b02",
+    "0fbe018d5001", "0fbf41010fb611", "89c189ca", "8b018b4104")]
+leaves += [(bytes.fromhex(x), False) for x in (
+    "89c283c201", "89c289d189c8", "89c2648b01", "0fb6c0", "668d4104")]
 code = bytearray(0x23000)
 addresses, hints, cases = [], [], []
 for i, (mov, eligible) in enumerate(leaves):
@@ -62,10 +72,24 @@ summary_exceptions=[{cases[1][0]}]
 HostReplaceable={cases[0][0]}
 [functions]
 ''' + ''.join(f'"0x{address:X}"="f{address:X}"\n' for address in addresses) + '\n'.join(hints)
+validation_config = common
+if a.host_stack:
+    common = common.replace('[xbe]', '[xbe]\ndisp_fold=true\nhost_stack=true\nelide_return_pc=true', 1)
+legacy = out/'legacy.toml'
+legacy.write_text(common.replace('[xbe]', '[xbe]\ninline_leaf=true\ninline_load_leaf=true', 1))
+subprocess.run([str(a.tool.resolve()), str(legacy), str(fixture), str(out/'legacy')], check=True, capture_output=True)
+stats = (out/'legacy'/'x86_recomp_stats.txt').read_text()
+assert f'inlined exact leaf calls {2*sum(c[3] for c in cases[:legacy_count])}\n' in stats
+no_load = out/'no-load.toml'
+no_load.write_text(common.replace('[xbe]', '[xbe]\ninline_leaf=true\ninline_short_leaf=true', 1))
+subprocess.run([str(a.tool.resolve()), str(no_load), str(fixture), str(out/'no-load')], check=True, capture_output=True)
+stats = (out/'no-load'/'x86_recomp_stats.txt').read_text()
+# 56 register moves + 28 constants + RET - two exclusions + three LEAs + one MOV pair.
+assert 'inlined exact leaf calls 174\n' in stats, stats
 wrappers = []
 for mode in ('off', 'on'):
     gen = out/mode; cfg = out/f'{mode}.toml'
-    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={str(mode == "on").lower()}\ninline_load_leaf={str(mode == "on").lower()}', 1))
+    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={str(mode == "on").lower()}\ninline_short_leaf={str(mode == "on").lower()}\ninline_load_leaf={str(mode == "on").lower()}', 1))
     subprocess.run([str(a.tool.resolve()), str(cfg), str(fixture), str(gen)], check=True, capture_output=True)
     body = (gen/'x86_recomp.0.cpp').read_text()
     if mode == 'on':
@@ -81,6 +105,7 @@ for mode in ('off', 'on'):
             prelude += ' ctx.ebx ^= 0x12345; ctx.xmm[0].u[0] ^= 0xABCDEF;'
         prelude += ' }\n'
     wrapper = out/f'{mode}.cpp'; wrapper.write_text(prelude); wrappers.append(str(wrapper))
+common = validation_config
 for name, value, summaries in [('type', '"true"', True), ('dependency', 'true', False)]:
     cfg = out/f'bad-{name}.toml'
     cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_leaf={value}', 1).replace('call_summaries=true', f'call_summaries={str(summaries).lower()}'))
@@ -91,9 +116,15 @@ for name, value in [('type', '"true"'), ('dependency', 'true')]:
     cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_load_leaf={value}', 1))
     result = subprocess.run([str(a.tool.resolve()), str(cfg)], capture_output=True, text=True)
     assert result.returncode and 'inline_load_leaf' in result.stderr
+for value in ('"true"', 'true'):
+    cfg = out/'bad-short.toml'
+    cfg.write_text(common.replace('[xbe]', f'[xbe]\ninline_short_leaf={value}', 1))
+    result = subprocess.run([str(a.tool.resolve()), str(cfg)], capture_output=True, text=True)
+    assert result.returncode and 'inline_short_leaf' in result.stderr
 declarations = ''.join(f'extern "C" void {mode}_sub_{address:08X}(X86Context&,uint8_t*);\n' for mode in ('off','on') for address in addresses)
 entries = ',\n'.join('{'+','.join([str(target), f'off_sub_{target:08X}',f'on_sub_{target:08X}',f'off_sub_{direct:08X}',f'on_sub_{direct:08X}',f'off_sub_{guarded:08X}',f'on_sub_{guarded:08X}'])+'}' for target,direct,guarded,_ in cases)
 test = out/'test.cpp'
+low_sp = '0x18000' if a.host_stack else '4'
 test.write_text('''#include "cpu/x86_ops.h"
 #include <array>
 #include <cassert>
@@ -121,8 +152,8 @@ int main() {
         auto* words=reinterpret_cast<uint32_t*>(&ca);
         for(size_t i=0;i<sizeof(ca)/4;++i) words[i]=random();
         ca.ecx=0x30101; ca.eax=trial; ca.fs_base=0;
-        ca.esp=trial%2?4:0x20000; ca.top &= 7;
-        cb=ca; ma.fill(uint8_t(trial)); mb=ma;
+        ca.esp=trial%2?''' + low_sp + ''':0x20000; ca.top &= 7;
+        cb=ca; ma.fill(uint8_t(trial * 17)); mb=ma;
         uint32_t target=mode<2?e.target:mode==2?entries[2].target:mode==3?0xFD000004:entries[0].target;
         std::memcpy(ma.data()+0x38000,&target,4); std::memcpy(mb.data()+0x38000,&target,4);
         enabled=false; (mode?e.off_guard:e.off_direct)(ca,ma.data());

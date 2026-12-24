@@ -59,9 +59,16 @@ struct Config {
     std::map<uint32_t, std::set<uint32_t>> live_inline_edges;
     std::set<uint32_t> live_gprs;  // verified weak aliases from the baseline link
     bool call_summaries = false;   // interprocedural register summaries sync only what a direct call needs (summary.cpp)
+    bool inline_short_leaf = false;  // up to two simple GPR operations before RET
     bool inline_load_leaf = false;  // include single 32-bit memory getters in inline_leaf
     bool inline_leaf = false;     // inline exact ret / GPR mov+ret leaves at direct and guarded calls
     std::set<uint32_t> summary_exceptions;  // explicitly force full synchronization for these function entries
+    bool restrict_auto = false;
+    std::set<uint32_t> auto_callers;
+    bool AutoAllowed(uint32_t entry) const { return !restrict_auto || auto_callers.count(entry); }
+    bool auto_keep_gprs = false;
+    bool auto_loops = false;
+    bool auto_icalls = false;
     bool call_keep_gprs = false;   // keep proven-preserved GPR locals across direct calls (requires call_summaries)
     std::set<uint32_t> call_keep_gpr_functions;  // alternatively enable that policy only in these callers
     bool flag_liveness = false;    // flags loaded at entry and saved for a tail call only where read (summary.cpp)

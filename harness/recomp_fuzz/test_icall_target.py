@@ -17,10 +17,12 @@ p.add_argument('--out', type=Path, required=True)
 p.add_argument('--cxx', default='/usr/bin/c++')
 p.add_argument('--runner', default='')
 p.add_argument('--sanitize', action='store_true')
+p.add_argument('--automatic', action='store_true')
+p.add_argument('--host-stack', action='store_true')
 a = p.parse_args()
 a.out = a.out.resolve()
 a.out.mkdir(parents=True, exist_ok=True)
-subprocess.run(['as', '--32', str(here/'fixtures/icall_target.S'), '-o', str(a.out/'fixture.o')], check=True)
+subprocess.run(['as', '--32', *(['--defsym', 'AUTO=1'] if a.automatic else []), str(here/'fixtures/icall_target.S'), '-o', str(a.out/'fixture.o')], check=True)
 subprocess.run(['ld', '-m', 'elf_i386', '-Ttext=0x11000', '-e', 'caller', str(a.out/'fixture.o'), '-o', str(a.out/'fixture.elf')], check=True)
 subprocess.run(['objcopy', '-O', 'binary', '--only-section=.text', str(a.out/'fixture.elf'), str(a.out/'fixture.bin')], check=True)
 symbols = {}
@@ -54,6 +56,12 @@ code_sections = [".text"]
 "0x11180" = "alternate"
 "0x11200" = "kernel_caller"
 '''
+if a.host_stack:
+    common = common.replace('[xbe]', '[xbe]\ndisp_fold=true\nhost_stack=true\nelide_return_pc=true', 1)
+addresses = [0x11000,0x11100,0x11180,0x11200]
+if a.automatic:
+    common += '"0x11300" = "preserved"\n"0x11320" = "twice"\n'
+    addresses += [0x11300,0x11320]
 wraps=[]
 for mode, guarded, fixed, profile in [('off',False,False,False), ('on',True,False,False),
                                       ('fixed_off',False,True,False), ('fixed_on',True,True,False),
@@ -61,17 +69,26 @@ for mode, guarded, fixed, profile in [('off',False,False,False), ('on',True,Fals
     gen=a.out/mode
     text=common.replace('partitions = 1', f'out = "{gen}"\npartitions = 1\nicall_profile = {str(profile).lower()}')
     if fixed: text+='\n[symbols]\nHostReplaceable = 0x11100\n'
-    if guarded: text+=f'\n[[icall_target]]\nat = 0x{symbols["callsite"]:X}\ntarget = 0x11100\n'
+    if guarded and a.automatic:
+        text=text.replace('[xbe]', '[xbe]\nauto_keep_gprs=true\nauto_loops=true\nauto_icalls=true', 1)
+    elif guarded: text+=f'\n[[icall_target]]\nat = 0x{symbols["callsite"]:X}\ntarget = 0x11100\n'
     config=a.out/f'{mode}.toml';config.write_text(text)
     subprocess.run([str(a.tool.resolve()),str(config)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     body=(gen/'x86_recomp.0.cpp').read_text()
-    assert ('if (t == 0x11100u)' in body) == guarded
+    assert ('if (t == 0x11100u)' in body) == (guarded and not (fixed and a.automatic))
+    if a.automatic:
+        assert body.count('X86_BARRIER();') == (2 if guarded else 3)
+        if guarded:
+            assert 'register countdown loops 1' in (gen/'x86_recomp_stats.txt').read_text()
+            assert body.count('x86_esi = ctx.esi;') < baseline_reloads
+        else:
+            baseline_reloads = body.count('x86_esi = ctx.esi;')
     prelude='#include "cpu/x86_ops.h"\n#undef X86_WEAK_ALIAS\n#define X86_WEAK_ALIAS(name, impl)\n'
-    for addr in [0x11000,0x11100,0x11180,0x11200]:
+    for addr in addresses:
         prelude+=f'#define sub_{addr:08X} {mode}_sub_{addr:08X}\n#define __imp__sub_{addr:08X} {mode}_imp_{addr:08X}\n'
     prelude+=f'#include "{gen}/x86_recomp.0.cpp"\n'
     prelude+='extern void FixtureOverride(X86Context&);\n'
-    for addr in [0x11000,0x11100,0x11180,0x11200]:
+    for addr in addresses:
         prelude+=f'extern "C" void {mode}_sub_{addr:08X}(X86Context& ctx,uint8_t* base) {{ {mode}_imp_{addr:08X}(ctx,base);'
         if addr==0x11100: prelude+=' FixtureOverride(ctx);'
         prelude+=' }\n'
@@ -99,6 +116,7 @@ for enabled in [True, False]:
     gen=a.out/f'included-{enabled}'
     text=f'includes = ["{fragment}"]\n'+common.replace('partitions = 1',f'out = "{gen}"\npartitions = 1')
     if not enabled:
+        text=text.replace('elide_return_pc=true','elide_return_pc=false')
         text=text.replace('call_summaries = true','call_summaries = false\ncall_keep_gprs=false\nicall_profile=false')
         text=text.replace('icall_cache = true','icall_cache = false')
     config=a.out/f'included-{enabled}.toml';config.write_text(text)

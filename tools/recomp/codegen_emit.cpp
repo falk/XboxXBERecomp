@@ -629,7 +629,29 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     std::function<const Summary*(uint32_t)> sum;
     if (sums_on_ && an_.cfg.call_summaries) sum = [this](uint32_t t) { return CallSummary(t); };
     size_t calls = 0;
-    const bool keep_gprs = an_.cfg.call_keep_gprs || an_.cfg.call_keep_gpr_functions.count(entry);
+    // Bound live ranges. Prefer repeated calls or a short loop with a
+    // direct call. No ABI assumptions: call_sync still reloads every write.
+    bool keep_gprs = an_.cfg.call_keep_gprs || an_.cfg.call_keep_gpr_functions.count(entry);
+    if (!keep_gprs && sum && !seh && !live_ && body.size() <= 96 && an_.cfg.AutoAllowed(entry) &&
+        (an_.cfg.auto_keep_gprs || an_.cfg.auto_loops)) {
+        unsigned useful = 0;
+        bool loop = false;
+        uint32_t last_useful = 0;
+        for (uint32_t pc : body) {
+            const auto* ins = an_.InsnAt(pc);
+            if (!ins) continue;
+            if (ins->flow == Flow::Call) {
+                const auto* cs = CallSummary(ins->target);
+                if (cs && (cs->reads & ~cs->writes & 0xEFu)) {
+                    ++useful;
+                    last_useful = pc;
+                }
+            }
+            if (ins->flow == Flow::Jcc && ins->target < pc && body_set_.count(ins->target) &&
+                useful && last_useful >= ins->target) loop = true;
+        }
+        keep_gprs = loop ? an_.cfg.auto_loops : (an_.cfg.auto_keep_gprs && useful >= 2);
+    }
     body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs, an_.cfg.host_stack, live_, entry);
     if (live_ && live_->collecting && !seh && !an_.continuations.count(entry) && an_.cfg.live_gprs.count(entry) &&
         !an_.cfg.trace.count(entry) && !an_.cfg.summary_exceptions.count(entry) && body_.find("hook") == std::string::npos) {
@@ -1045,7 +1067,9 @@ bool CodeGen::Run() {
     }
 
     std::string stats = F("functions %zu\ninstructions %zu\n", funcs.size(), insn_count_);
-    if (!an_.cfg.icall_targets.empty()) stats += F("guarded indirect call sites %zu\n", guarded_calls_);
+    if (an_.cfg.auto_loops) stats += F("register countdown loops %zu\n", counted_loops_);
+    if (an_.cfg.auto_icalls) stats += F("automatic slot guards %zu\n", auto_guards_);
+    if (!an_.cfg.icall_targets.empty() || auto_guards_) stats += F("guarded indirect call sites %zu\n", guarded_calls_);
     if (an_.cfg.inline_leaf) stats += F("inlined exact leaf calls %zu\n", inline_leaf_calls_);
     if (an_.cfg.x87_static_stack) {
         stats += F("x87 functions %zu, static stack %zu\n", x87_funcs_, x87_static_funcs_);
