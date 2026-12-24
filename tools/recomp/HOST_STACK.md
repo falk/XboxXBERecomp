@@ -80,9 +80,8 @@ Static, linked for the Cortex-A57, against the options `switch_config.py` alread
 | Chaos Theory | −8.0% | −6.7% | 54,632 of 85,050 | 829 |
 | Crimson Skies | −8.7% | −7.3% | 36,032 of 47,053 | 158 |
 
-The return addresses are those of the final rules. The other columns and the timings below were made before
-the rules for indexed reads and for code entered in its middle, which store 0.4% to 3.3% more of the
-return addresses again.
+The return addresses are those of the final rules. The other columns were made before the rules for indexed
+reads and for code entered in its middle, which store 0.4% to 3.3% more of the return addresses again.
 
 Measured on a Switch Lite in handheld mode, CPU time of the title per frame at a steady 60 fps, runs in
 mirrored order. The control is each game's own configuration at that revision, so the gains include older options
@@ -92,11 +91,14 @@ took 9.15 and 9.17 ms, the older options alone 8.85 and 9.11 ms, and `host_stack
 
 | Title | Control | New code | Change |
 | --- | ---: | ---: | ---: |
-| BLACK, 80 s in one room | 9.16 ms (9.10 to 9.21, 3 runs) | 8.75 ms (8.67 to 8.89, 3 runs) | −4.4% |
-| Crimson Skies, scripted tutorial | 5.64 ms (5.58 to 5.70, 5 runs) | 5.47 ms (5.32 to 5.68, 5 runs) | −3.0% |
+| BLACK, 80 s in one room | 9.32 ms (9.24 to 9.46, 3 runs) | 8.90 ms (8.81 to 8.96, 3 runs) | −4.5% |
+| Crimson Skies, scripted tutorial | 5.56 ms (5.46 to 5.64, 4 runs) | 5.44 ms (5.25 to 5.60, 4 runs) | −2.1% |
+
+An earlier session without the last two rules gave 9.16 to 8.75 ms in BLACK (3 runs each) and 5.64 to 5.47 ms in
+Crimson Skies (5 runs each). Single runs of Crimson Skies overlap.
 
 `XBE_MEM_BLOCKS=1` in the runtime adds to it. In Crimson Skies (with the runtime's mapping code copied into the
-port) it took the old code to 5.51 ms and the new to 5.38 ms, 4 runs each.
+port) it took the new code from 5.41 to 5.25 ms, 4 runs each.
 
 Elapsed time falls less than the instruction count. In a profile of BLACK about 55% of the samples in translated
 code are on loads. Burnout 3 and Chaos Theory have not been timed.
