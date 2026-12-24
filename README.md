@@ -40,6 +40,10 @@ caches indirect targets, `call_summaries` limits register synchronization,
 `flag_liveness` avoids unnecessary flag loads and `rep_inline` uses local
 registers for string operations. For summaries, list all native replacement
 source directories in `native_sources` relative to the game root.
+`host_stack` and `elide_return_pc` shorten pushes and calls
+([conditions](tools/recomp/HOST_STACK.md)).
+`inline_ftol` converts floats to integers in place of calling the CRT's `_ftol2`
+([details](tools/recomp/INLINE_FTOL.md)).
 Supply `hot_functions` to group profiled code into separate partitions.
 [Register passing](tools/recomp/LIVE_GPRS.md) is a separate experiment
 that requires a baseline link and a verified list of weak aliases.

@@ -27,6 +27,14 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_inline_leaf.py
         --tool $<TARGET_FILE:xbe_recomp> --out ${CMAKE_CURRENT_BINARY_DIR}/inline_leaf
         --cxx ${CMAKE_CXX_COMPILER})
+    add_test(NAME host_stack COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_host_stack.py
+        --tool $<TARGET_FILE:xbe_recomp> --out ${CMAKE_CURRENT_BINARY_DIR}/host_stack
+        --cxx ${CMAKE_CXX_COMPILER})
+    add_test(NAME inline_ftol COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_inline_ftol.py
+        --tool $<TARGET_FILE:xbe_recomp> --out ${CMAKE_CURRENT_BINARY_DIR}/inline_ftol
+        --cxx ${CMAKE_CXX_COMPILER})
     if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
         add_test(NAME switch_config COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/../../harness/recomp_fuzz/test_switch_config.py)

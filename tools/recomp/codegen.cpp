@@ -182,6 +182,13 @@ const Summary* CodeGen::CallSummary(uint32_t t) const {
     return s && !s->fixed ? s : nullptr;
 }
 
+const char* CodeGen::PushReturn(uint32_t t) {
+    const Summary* s = an_.cfg.elide_return_pc ? CallSummary(t) : nullptr;
+    if (!s || s->reads_pc) return "X86_PUSH32";
+    ++return_pcs_elided_;
+    return "X86_SKIP_PC";
+}
+
 bool CodeGen::CallTouchesX87(uint32_t t) const {
     const Summary* s = CallSummary(t);
     return !s || ((s->reads | s->writes) & Summary::kX87);
@@ -334,13 +341,28 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                     Line(Fmt("\tX86_PUSH32(0x%Xu);", next));
                     pending_.valid = false;
                     return;
+                } else if (an_.InlinesFtol(t)) {
+                    // st0 to edx:eax and a pop; no other register the code after it may use changes, and no flag local.
+                    // The registers and slots only the original's leftovers need are named so that they do not become
+                    // locals (X86_ANY) or dirty slots.
+                    ++inline_ftols_;
+                    const std::string regs = Fmt("ctx.eax, X86_ANY(ecx), ctx.edx, ctx.esp, X86_ANY(ebp), 0x%Xu", next);
+                    if (x87_static_) {
+                        const int st0 = ((0 - x87_depth_) % 8 + 8) % 8, free = (st0 + 7) % 8;
+                        Line(Fmt("\tX86_FTOL2_STATIC(%s, %d, %d);", regs.c_str(), st0, free));
+                        --x87_depth_;
+                    } else
+                        Line(Fmt("\tX86_FTOL2(%s);", regs.c_str()));
+                    pending_.valid = false;
+                    return;
                 } else if (an_.functions.count(t)) {
                     // a callee that never touches the x87 state needs no static stack in ctx
                     x87_sync = CallTouchesX87(t);
                     if (!x87_sync && x87_static_) sync_x87_skipped_++;
                     std::string leaf = InlineLeaf(t);
-                    if (!leaf.empty()) Line(Fmt("\tX86_PUSH32(0x%Xu); %s", next, leaf.c_str()));
-                    else Line(Fmt("\t%sX86_PUSH32(0x%Xu); %s(ctx, base);", x87_sync ? xout.c_str() : "", next, FuncName(t).c_str()));
+                    const char* push = PushReturn(t);
+                    if (!leaf.empty()) Line(Fmt("\t%s(0x%Xu); %s", push, next, leaf.c_str()));
+                    else Line(Fmt("\t%s%s(0x%Xu); %s(ctx, base);", x87_sync ? xout.c_str() : "", push, next, FuncName(t).c_str()));
                 } else {
                     Line(Fmt("\t%sX86_PUSH32(0x%Xu); x86_icall_fast(ctx, base, 0x%Xu);", xout.c_str(), next, t));
                 }

@@ -110,6 +110,14 @@ struct Rec {
     bool esp_other = false;     // writes esp in a way not modelled
     bool frame_value = false;   // materializes esp as a value, including indexed/partial forms
     bool push_reg = false;      // Push of r0 (else of something else)
+    struct MemRead {
+        int base;      // general register, or -1
+        bool index;
+        int32_t disp;
+        int32_t size;  // bytes
+    };
+    std::vector<MemRead> mem_reads;  // explicit memory operands the instruction reads, and lea operands (size 0)
+    bool table = false;         // an indirect jump whose table is known
     int hidden = -1;            // an implicit store through this register (stos, movs): how far is not known
     // control flow
     std::vector<int> succ;      // instructions of the body
@@ -261,6 +269,10 @@ void Facts(const Analysis& an, Rec& r, const ZydisDecodedInstruction& in, const 
             int b = GprIndex(o.mem.base), x = GprIndex(o.mem.index);
             if (b >= 0) r.use |= 1u << b;
             if (x >= 0) r.use |= 1u << x;
+            // a pop to memory has no read of its own; lea takes the address
+            if (o.visibility != ZYDIS_OPERAND_VISIBILITY_HIDDEN && o.mem.segment != ZYDIS_REGISTER_FS &&
+                (m == ZYDIS_MNEMONIC_LEA || (o.actions & ZYDIS_OPERAND_ACTION_MASK_READ)))
+                r.mem_reads.push_back({b, x >= 0, int32_t(o.mem.disp.value), m == ZYDIS_MNEMONIC_LEA ? 0 : int32_t(o.size / 8)});
             if (o.visibility == ZYDIS_OPERAND_VISIBILITY_HIDDEN && (o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && b != kEsp)
                 r.hidden = b;
             if (o.visibility != ZYDIS_OPERAND_VISIBILITY_HIDDEN && (o.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
@@ -324,6 +336,18 @@ void Facts(const Analysis& an, Rec& r, const ZydisDecodedInstruction& in, const 
     if (m == ZYDIS_MNEMONIC_BSF || m == ZYDIS_MNEMONIC_BSR || m == ZYDIS_MNEMONIC_CMPXCHG || m == ZYDIS_MNEMONIC_CMPXCHG8B) {
         r.use |= r.def;
         r.kill = 0;
+    }
+    // Zydis does not report that cmps and scas move esi and edi (it does for movs, stos and lods)
+    if (in.operand_count_visible == 0) {
+        switch (m) {
+            case ZYDIS_MNEMONIC_CMPSB: case ZYDIS_MNEMONIC_CMPSW: case ZYDIS_MNEMONIC_CMPSD:
+                r.use |= 1u << 6, r.def |= 1u << 6;
+                [[fallthrough]];
+            case ZYDIS_MNEMONIC_SCASB: case ZYDIS_MNEMONIC_SCASW: case ZYDIS_MNEMONIC_SCASD:
+                r.use |= 1u << 7, r.def |= 1u << 7;
+                break;
+            default: break;
+        }
     }
     if (in.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE)) {
         r.use |= r.def;  // nothing happens with ecx 0
@@ -439,6 +463,18 @@ void Facts(const Analysis& an, Rec& r, const ZydisDecodedInstruction& in, const 
     (void)an;
 }
 
+// What one function does with the word at its entry esp, the return address (Summaries::ReturnAddresses).
+struct PcUse {
+    bool reads = false;      // it reads the word, takes its address, or may do either
+    int32_t args = 0;        // the bytes above the word it names: its arguments, as far as fixed offsets show
+    struct Site {
+        uint32_t target;
+        bool known;          // esp before the call (or at the tail jump) is known
+        int32_t off;         // ... relative to esp at entry
+    };
+    std::vector<Site> calls, tails;
+};
+
 class Engine {
 public:
     Engine(const Analysis& an, std::map<uint32_t, Summary>& sums) : an_(an), sums_(sums) {}
@@ -450,7 +486,8 @@ public:
         bool diverged = false;  // the forward pass did not converge
     };
     bool Build(uint32_t entry, FuncInfo& fi, const std::set<uint32_t>& native);
-    Result Analyze(const FuncInfo& fi);
+    Result Analyze(const FuncInfo& fi, struct PcUse* pc = nullptr);
+    void ReturnAddressUse(const FuncInfo& fi, const std::vector<State>& in, PcUse& u);
     const std::map<uint32_t, FuncInfo>* info = nullptr;
 
     // A: the bytes above its return address a function may store to (its arguments), INT_MAX for any
@@ -514,6 +551,14 @@ bool Engine::Build(uint32_t entry, FuncInfo& fi, const std::set<uint32_t>& nativ
             return fix("SEH frame");
         Facts(an_, r, in, ops);
         uint32_t next = va + info->len;
+        if (info->flow == Flow::Call && an_.InlinesFtol(info->target)) {  // written in place: an instruction, not a call
+            r = Rec{};
+            r.va = va;
+            r.flow = Flow::Normal;
+            r.use = Summary::kX87;
+            r.kill = 1u << 0 | 1u << 2;  // eax, edx
+            r.def = r.kill | Summary::kX87;
+        }
         // where the generated code goes for a target (CodeGen::Target)
         auto edge = [&](uint32_t t) {
             if (index.count(t)) r.succ.push_back(index[t]);
@@ -521,7 +566,7 @@ bool Engine::Build(uint32_t entry, FuncInfo& fi, const std::set<uint32_t>& nativ
             else r.unknown_exit = true;
         };
         bool falls = false;
-        switch (info->flow) {
+        switch (r.flow) {
             case Flow::Normal: falls = true; break;
             case Flow::Call:
                 falls = true;
@@ -543,7 +588,7 @@ bool Engine::Build(uint32_t entry, FuncInfo& fi, const std::set<uint32_t>& nativ
             case Flow::JmpIndirect: {
                 auto jt = an_.jump_tables.find(va);
                 if (jt != an_.jump_tables.end())
-                    for (uint32_t t : jt->second.targets) edge(t);
+                    for (uint32_t t : jt->second.targets) edge(t), r.table = true;
                 r.unknown_exit = true;  // the table's default, an indirect jump, a kernel thunk jump
                 break;
             }
@@ -868,7 +913,102 @@ static const FuncInfo& Extend(const FuncInfo& fi, const std::map<uint32_t, FuncI
     return tmp;
 }
 
-Engine::Result Engine::Analyze(const FuncInfo& fi0) {
+// Reads of the return address, and addresses taken of it, through esp or a register that holds a stack address. An
+// operand whose offset is not known counts as one, and so does an index into the frame: how far it goes is not known
+// (Burnout 3's 00222EB0 sums 32 words from a local of one). What is left to trust is a pointer to an object of the
+// frame once its offset is lost, here or in a callee: it is taken to stay within the object.
+void Engine::ReturnAddressUse(const FuncInfo& fi, const std::vector<State>& in, PcUse& u) {
+    auto touch = [&](int32_t off, int32_t size) {
+        if (off < 4 && off + size > 0) u.reads = true;
+        if (off + size > 4) u.args = std::max(u.args, off + size - 4);
+    };
+    // the frame pointer offsets of this function: a call that may change ebp loses the value, not the frame
+    std::set<int32_t> frames;
+    for (const State& s : in)
+        if (s.reached && s.reg[5].kind == Val::Stack) frames.insert(s.reg[5].x);
+    // the registers pushed on every path to a point and not popped since: code entered in the middle of a function pops
+    // what its own entry never saved (Crimson Skies' 0018063D), whatever is pushed further on
+    std::vector<uint8_t> pushed(fi.recs.size(), 0xFF);
+    pushed[fi.entry] = 0;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t k = 0; k < fi.recs.size(); k++) {
+            const Rec& r = fi.recs[k];
+            if (!in[k].reached || r.trap) continue;
+            uint8_t o = pushed[k];
+            if (r.r0 >= 0 && r.op == Op::Push && r.push_reg) o |= uint8_t(1u << r.r0);
+            if (r.r0 >= 0 && r.op == Op::Pop) o &= uint8_t(~(1u << r.r0));
+            for (int t : r.succ)
+                if (pushed[t] & ~o) pushed[t] &= o, changed = true;
+        }
+    }
+    // How low esp can be at a point: by what the function pushed on every path there, as a call only raises it. An esp
+    // worked out from the return below that is lower still cannot be: the function was entered in its middle and pops
+    // words its caller pushed, the return address first.
+    std::vector<int32_t> low(fi.recs.size(), INT_MIN);  // INT_MIN: not reached yet, or not known
+    low[fi.entry] = 0;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t k = 0; k < fi.recs.size(); k++) {
+            const Rec& r = fi.recs[k];
+            if (!in[k].reached || r.trap || low[k] == INT_MIN) continue;
+            int32_t o = low[k], d = 0;
+            bool bot = false;
+            if (r.op == Op::Push) d = -4;
+            else if (r.op == Op::Pop) d = 4;
+            else if (r.op == Op::EspImm) d = r.imm;
+            else if (r.call != Rec::None && !CallDelta(r, d, bot)) d = 0;
+            const bool lost = r.esp_other || r.op == Op::EspSet || r.op == Op::EspLea || r.op == Op::Leave;
+            for (int t : r.succ) {
+                int32_t v = std::min(o + d, 0);
+                if (lost) {
+                    if (!in[t].reached || in[t].esp.kind != Esp::Known || in[t].esp.assumed) continue;
+                    v = std::min(in[t].esp.off, 0);
+                }
+                if (v > low[t]) low[t] = v, changed = true;
+            }
+        }
+    }
+    for (size_t k = 0; k < fi.recs.size(); k++) {
+        const Rec& r = fi.recs[k];
+        const State& s = in[k];
+        if (!s.reached || r.trap) continue;
+        const bool known = s.esp.kind == Esp::Known;
+        if (r.esp_other) u.reads = true;  // popad, pop esp and the like
+        for (const Rec::MemRead& m : r.mem_reads) {
+            const int32_t size = m.size ? m.size : 1;
+            if (m.index && (m.base == kEsp || (m.base >= 0 && (s.reg[m.base].kind == Val::Stack || (m.base == 5 && !frames.empty()))))) {
+                u.reads = true;
+                continue;
+            }
+            if (m.base == kEsp) {
+                if (known) touch(s.esp.off + m.disp, size);
+                else u.reads = true;
+            } else if (m.base >= 0 && s.reg[m.base].kind == Val::Stack) touch(s.reg[m.base].x + m.disp, size);
+            else if (m.base == 5)
+                for (int32_t f : frames) touch(f + m.disp, size);
+        }
+        // esp itself as a value (mov reg, esp; push esp; arithmetic)
+        if (r.frame_value && r.mem_reads.empty()) {
+            if (known) touch(s.esp.off, 1);
+            else u.reads = true;
+        }
+        if (r.op == Op::AddImm && s.reg[r.r0].kind == Val::Stack) touch(s.reg[r.r0].x + r.imm, 1);
+        if (r.op == Op::Pop) {
+            if (known) touch(s.esp.off, 4);
+            else if (r.r0 < 0 || !(pushed[k] & (1u << r.r0))) u.reads = true;
+            // else: a register saved above and restored after a call whose pops are not known
+        }
+        if (r.op == Op::Leave && s.reg[5].kind == Val::Stack) touch(s.reg[5].x, 4);
+        if (known && s.esp.assumed && s.esp.off < low[k]) u.reads = true;
+        if (r.call == Rec::Direct) u.calls.push_back({r.target, known, s.esp.off});
+        for (uint32_t t : r.tails) u.tails.push_back({t, known, s.esp.off});
+        if (r.unknown_exit && !r.table) u.reads = true;
+    }
+    if (u.args > 1024) u.args = INT_MAX;
+}
+
+Engine::Result Engine::Analyze(const FuncInfo& fi0, PcUse* pc) {
     FuncInfo ext;
     const FuncInfo& fi = info ? Extend(fi0, *info, ext) : fi0;
     Result res;
@@ -1005,6 +1145,11 @@ Engine::Result Engine::Analyze(const FuncInfo& fi0) {
             return res;
         }
         p = &p2;
+    }
+
+    if (pc) {
+        ReturnAddressUse(fi, p->in, *pc);
+        return res;
     }
 
     // exits
@@ -1219,6 +1364,48 @@ void Summaries::Run(const Analysis& an, const std::set<uint32_t>& native_in) {
             break;
         }
     }
+    // The return address. A tail call's target finds this function's own at its entry when esp is back there, and a
+    // callee that names more argument bytes than were pushed reaches it from below. Fixed functions may do anything
+    // with their own; as elsewhere in this file they are taken to use no more arguments than their caller pushed.
+    std::map<uint32_t, PcUse> uses;
+    for (uint32_t f : an.functions) {
+        const FuncInfo& fi = info[f];
+        if (fi.fixed || sums_[f].fixed) continue;
+        if (eng.Analyze(fi, &uses[f]).diverged) uses[f].reads = true;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto& [f, u] : uses) {
+            bool reads = u.reads;
+            int32_t args = u.args;
+            auto over = [&](int32_t off, int32_t a) {  // the target names [off + 4, off + 4 + a) of this frame
+                if (a == INT_MAX || off + 4 + a > 1024) args = INT_MAX;
+                else if (a) args = std::max(args, off + a);
+                if (a && off < 0 && (a == INT_MAX || off + 4 + a > 0)) reads = true;
+            };
+            for (const PcUse::Site& c : u.calls) {
+                auto t = uses.find(c.target);
+                if (t == uses.end() || !t->second.args) continue;
+                if (c.known) over(c.off - 4, t->second.args);  // below the pushed return address
+                else reads = true;
+            }
+            for (const PcUse::Site& c : u.tails) {
+                auto t = uses.find(c.target);
+                if (t == uses.end() || !c.known || t->second.reads) reads = true;
+                else over(c.off, t->second.args);
+            }
+            if (reads != u.reads || args > u.args) {
+                u.reads = reads;
+                u.args = std::max(u.args, args);
+                changed = true;
+            }
+        }
+    }
+    size_t blind = 0;
+    for (auto& [f, u] : uses) {
+        sums_[f].reads_pc = u.reads;
+        blind += !u.reads;
+    }
     // a function that never returns keeps the empty sets (no caller continues after it); its esp is not known
     size_t fixed = 0, known = 0, pres = 0;
     std::map<std::string, size_t> why;
@@ -1232,8 +1419,9 @@ void Summaries::Run(const Analysis& an, const std::set<uint32_t>& native_in) {
         pres += (~s.writes & 0xE8u) == 0xE8u;  // ebx, ebp, esi, edi all kept
     }
     char buf[256];
-    std::snprintf(buf, sizeof buf, "summaries %zu functions, %d rounds, fixed %zu, esp known %zu, ebx/ebp/esi/edi kept %zu\n",
-                  sums_.size(), rounds, fixed, known, pres);
+    std::snprintf(buf, sizeof buf, "summaries %zu functions, %d rounds, fixed %zu, esp known %zu, ebx/ebp/esi/edi kept %zu, "
+                  "return address unused %zu\n",
+                  sums_.size(), rounds, fixed, known, pres, blind);
     stats_ = buf;
     for (auto& [w, c] : why) {
         std::snprintf(buf, sizeof buf, "summaries fixed (%s) %zu\n", w.c_str(), c);

@@ -24,6 +24,7 @@ struct Summary {
     bool esp_known = false;  // ctx.esp at return is ctx.esp at entry plus esp
     int32_t esp = 0;
     int32_t ret = -1;        // what its rets add to esp (4 + imm) when all agree and it leaves by no other way (fuzzer)
+    bool reads_pc = true;    // its code, or a tail call's, may use the word at entry esp (the return address)
     bool fixed = true;       // not analysed: anything may happen (host override, hook, SEH frame, trace, ...)
     std::string why;         // what made it fixed
 };

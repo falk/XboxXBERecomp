@@ -28,6 +28,7 @@ class SwitchConfigTest(unittest.TestCase):
         self.assertEqual(xbe['native_sources'], ['game code'])
         for key in ('call_summaries', 'inline_leaf', 'inline_load_leaf', 'flag_liveness'):
             self.assertTrue(xbe[key])
+        self.assertTrue(xbe['inline_ftol'])
         self.assertNotIn('rep_inline', xbe)
 
     def test_opt_in_leaves(self):
@@ -42,12 +43,28 @@ class SwitchConfigTest(unittest.TestCase):
         self.assertTrue(overlay()['inline_load_leaf'])
 
     def test_opt_out(self):
-        self.source.write_text('[xbe]\ncall_summaries=false\nflag_liveness=false\n')
+        self.source.write_text('[xbe]\ncall_summaries=false\nflag_liveness=false\ninline_ftol=false\n')
         xbe = tomllib.loads(configure(self.source, self.out, [self.native], True))['xbe']
         self.assertNotIn('inline_leaf', xbe)
         self.assertNotIn('inline_load_leaf', xbe)
         self.assertFalse(xbe['flag_liveness'])
+        self.assertFalse(xbe['inline_ftol'])
         self.assertTrue(xbe['rep_inline'])
+
+    def test_host_stack(self):
+        def overlay():
+            return tomllib.loads(configure(self.source, self.out, [self.native], host_stack=True))['xbe']
+        keys = ('disp_fold', 'host_stack', 'elide_return_pc')
+        cfg = overlay()
+        self.assertEqual([cfg[k] for k in keys], [True] * 3)
+        self.assertFalse(set(keys) & set(tomllib.loads(configure(self.source, self.out, [self.native]))['xbe']))
+        self.source.write_text('[xbe]\nelide_return_pc=false\n')
+        cfg = overlay()
+        self.assertEqual([cfg[k] for k in keys], [True, True, False])
+        self.source.write_text('[xbe]\ndisp_fold=false\n')  # the other two need it, or are asked for with it
+        self.assertFalse(set(keys) & set(overlay()))
+        self.source.write_text('[xbe]\ncall_summaries=false\n')
+        self.assertNotIn('elide_return_pc', overlay())
 
     def test_native_override_changes_key(self):
         before = configure(self.source, self.out, [self.native])

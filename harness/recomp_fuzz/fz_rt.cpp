@@ -9,7 +9,7 @@
 // touches it) and changes only what it may change (always the registers it must write, esp by its known change); the
 // final digest leaves out the flags, which nothing reads after a return. FZ_SUMCHECK=1 checks the summaries of the
 // functions themselves instead: each trial runs twice, the second time with everything the summary says the function
-// does not read changed, and the outcome, calls, memory and the registers must agree as the summary says.
+// does not read changed (its return address too), and the outcome, calls, memory and the registers must agree as the summary says.
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
@@ -33,7 +33,9 @@ namespace {
 // Guest memory: 4 GB of one shared memory file at g_base, with its last kWrap bytes mapped again below g_base and its
 // first kWrap bytes again above g_base + 4 GB, so an address computed in 64 bits (disp_fold's X86_EP) that passes 0 or
 // 4 GB reaches the same byte as the 32 bit address the guest means. Pages are numbered by guest address.
-constexpr uint64_t kFour = 1ull << 32, kWrap = 1ull << 17;
+// Beyond both lies kGuard of nothing, so a stack or index that runs away as a host address (host_stack) faults there
+// and not in the fuzzer's own memory.
+constexpr uint64_t kFour = 1ull << 32, kWrap = 1ull << 17, kGuard = 1ull << 32;
 int g_memfd = -1;
 constexpr size_t kMaxPages = 8192;
 constexpr uint32_t kBudget = 4096;
@@ -50,6 +52,7 @@ uint64_t g_tsc;
 uint32_t g_trap_va;
 bool g_dump;
 bool g_sumcheck;  // FZ_SUMCHECK
+bool g_guessed;   // a recorder guessed how much its callee pops
 
 void DumpCtx(const char* tag, const X86Context& c) {
     std::fprintf(stderr, "%s eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X flags %u%u%u%u%u top %u fsw %04X\n", tag, c.eax, c.ecx, c.edx, c.ebx, c.esp, c.ebp, c.esi, c.edi, c.cf, c.zf, c.sf, c.of, c.pf, c.top, c.fsw);
@@ -229,6 +232,7 @@ void CalleeSum(X86Context& ctx, const FzSum& s) {
     uint64_t h = Mix(g_trace);
     // (the summary check pops what the callee's rets pop, else only the return address: a ret reached with esp
     // elsewhere is not a run the summaries cover)
+    g_guessed |= !s.esp_known && s.ret < 0;
     ctx.esp += s.esp_known  ? uint32_t(s.esp)
                : g_sumcheck ? uint32_t(s.ret >= 0 ? s.ret : 4)
                             : 4 + 4 * uint32_t(Mix(h + 7) & 3);
@@ -269,6 +273,7 @@ void CalleeSum(X86Context& ctx, const FzSum& s) {
 void Callee(X86Context& ctx) {
     uint64_t h = Mix(g_trace);
     // a callee may leave anything in every register; it pops its return address and 0 to 3 stdcall arguments
+    g_guessed = true;
     ctx.esp += g_sumcheck ? 4 : 4 + 4 * uint32_t(Mix(h + 7) & 3);
     ctx.eax = Word(h);
     ctx.ecx = Word(Mix(h + 1));
@@ -323,7 +328,9 @@ void InitCtx(X86Context& ctx, uint64_t s) {
     auto r = [&](int k) { return Mix(s * 31 + uint64_t(k)); };
     uint32_t* gpr = &ctx.eax;
     for (int i = 0; i < 8; i++) gpr[i] = Word(r(i));
-    ctx.esp = 0x00E00000u + (uint32_t(r(20)) & 0xFFC);
+    // The summary check changes the return address: its stack is where the pointers Word makes hardly ever reach, so only
+    // one made from esp finds it.
+    ctx.esp = (g_sumcheck ? 0x70E00000u : 0x00E00000u) + (uint32_t(r(20)) & 0xFFC);
     ctx.cf = r(21) & 1;
     ctx.zf = r(22) & 1;
     ctx.sf = r(23) & 1;
@@ -353,6 +360,7 @@ struct Trial {
     int outcome = 0;
     X86Context init, end;
     uint64_t trace = 0, mem = 0, thrown = 0;
+    bool guessed = false;  // see g_guessed
 };
 
 // what the summary says the function does not read, changed (FZ_SUMCHECK)
@@ -445,12 +453,14 @@ void x86_resume(X86Context& ctx, uint8_t*, const X86Resume& r) {
     Record(0xF9000000u ^ r.target, ctx);
     siglongjmp(g_jmp, kTrap);
 }
+void x86_resume_in(X86Context& ctx, uint8_t* base, X86Resume r, uint32_t) { x86_resume(ctx, base, r); }
 [[noreturn]] void x86_trap(X86Context& ctx, uint32_t va, const char*) {
     Record(0xF8000000u ^ va, ctx, false);
     g_trap_va = va;
     siglongjmp(g_jmp, kTrap);
 }
 void x86_priv(X86Context& ctx, uint32_t va, const char*) { Record(0xF7000000u ^ va, ctx, false); }
+void x86_debug_service(X86Context& ctx) { Record(0xF4000000u, ctx); }
 uint32_t x86_trace(X86Context& ctx, uint32_t va, uint32_t ret) {
     Record(0xF6000000u ^ va, ctx);
     return ret ? ret : 1;
@@ -467,7 +477,7 @@ void x86_cpuid(X86Context& ctx) {
 }
 
 // one run from the trial's context (changed as the summary allows with perturb)
-static Trial RunTrial(X86Func* fn, uint64_t s, unsigned timeout_ms, const FzSum* perturb) {
+static Trial RunTrial(X86Func* fn, uint64_t s, unsigned timeout_ms, const FzSum* perturb, bool change_pc = false) {
     static Trial r;
     r = Trial{};
     static X86Context ctx alignas(64);
@@ -475,8 +485,16 @@ static Trial RunTrial(X86Func* fn, uint64_t s, unsigned timeout_ms, const FzSum*
     InitCtx(ctx, s);
     if (perturb) Perturb(ctx, *perturb, Mix(s ^ 0xBADC0DE));
     r.init = ctx;
+    // the return address, changed; the comparison sees the word only if the function wrote it
+    x86_u32u* pc = change_pc ? reinterpret_cast<x86_u32u*>(g_base + ctx.esp) : nullptr;
+    uint32_t pc_was = 0, pc_now = 0;
+    if (pc) {
+        pc_was = *pc;
+        *pc = pc_now = pc_was ^ 0x00105A5Cu;
+    }
     g_trace = 0;
     g_calls = 0;
+    g_guessed = false;
     g_tsc = 0;
     g_trap_va = 0;
     itimerval it{};
@@ -498,6 +516,8 @@ static Trial RunTrial(X86Func* fn, uint64_t s, unsigned timeout_ms, const FzSum*
     r.outcome = outcome;
     r.end = ctx;
     r.trace = g_trace;
+    r.guessed = g_guessed;
+    if (pc && *pc == pc_now) *pc = pc_was;
     if (outcome != kTimeout && outcome != kMemLimit && outcome != kFault) r.mem = MemDigest();
     Reset();
     return r;
@@ -574,6 +594,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     FILE* out = std::fopen(argv[1], "w");
+    if (!out) {
+        std::perror(argv[1]);
+        return 3;
+    }
     int trials = argc > 2 ? std::atoi(argv[2]) : 4;
     size_t first = argc > 3 ? std::strtoul(argv[3], nullptr, 0) : 0;
     size_t count = argc > 4 ? std::strtoul(argv[4], nullptr, 0) : ~size_t(0);
@@ -592,8 +616,8 @@ int main(int argc, char** argv) {
     int only_trial = std::getenv("FZ_TRIAL") ? std::atoi(std::getenv("FZ_TRIAL")) : -1;
     unsigned timeout_ms = std::getenv("FZ_TIMEOUT_MS") ? unsigned(std::atoi(std::getenv("FZ_TIMEOUT_MS"))) : 300;
     g_memfd = memfd_create("fz_guest", 0);
-    uint8_t* span = static_cast<uint8_t*>(mmap(nullptr, kFour + 2 * kWrap, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
-    g_base = span == MAP_FAILED ? static_cast<uint8_t*>(MAP_FAILED) : span + kWrap;
+    uint8_t* span = static_cast<uint8_t*>(mmap(nullptr, kFour + 2 * (kWrap + kGuard), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    g_base = span == MAP_FAILED ? static_cast<uint8_t*>(MAP_FAILED) : span + kGuard + kWrap;
     if (g_memfd < 0 || ftruncate(g_memfd, off_t(kFour)) ||
         mmap(g_base, kFour, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, g_memfd, 0) == MAP_FAILED ||
         mmap(g_base - kWrap, kWrap, PROT_NONE, MAP_SHARED | MAP_FIXED, g_memfd, off_t(kFour - kWrap)) == MAP_FAILED ||
@@ -620,7 +644,7 @@ int main(int argc, char** argv) {
     while (fz_table[n].fn) n++;
     size_t stats[7] = {};
     bool sumcheck = g_sumcheck = std::getenv("FZ_SUMCHECK") != nullptr;
-    size_t checked = 0, bad = 0, misaligned = 0;
+    size_t checked = 0, bad = 0, misaligned = 0, pc_changed = 0;
     BuildIcallTable();
     for (size_t i = first; i < n && i - first < count; i++) {
         if (only && fz_table[i].va != only) continue;
@@ -649,7 +673,9 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (outcome == kTimeout || outcome == kMemLimit || outcome == kFault) continue;
-            Trial b = RunTrial(fz_table[i].fn, s, timeout_ms, own);
+            // the return address is left alone after a guessed pop: an esp off by a word reads it as something else
+            const bool change_pc = !own->reads_pc && !a.guessed;
+            Trial b = RunTrial(fz_table[i].fn, s, timeout_ms, own, change_pc);
             std::string why = SumCheck(*own, a, b);
             if (b.outcome == kTimeout || b.outcome == kMemLimit || b.outcome == kFault) why = "";
             // a ret reached with esp off its entry value (a recorder popped more or less than the code expects): the
@@ -661,12 +687,19 @@ int main(int argc, char** argv) {
                 continue;
             }
             checked++;
+            pc_changed += change_pc;
             if (!why.empty()) bad++;
             std::fprintf(out, "%08X %d %d %s\n", fz_table[i].va, t, int(outcome), why.empty() ? "ok" : why.c_str());
         }
     }
-    std::fclose(out);
-    if (sumcheck) std::fprintf(stderr, "fz: summary check %zu trials, %zu disagree, %zu left with esp off\n", checked, bad, misaligned);
+    // a full disk drops whole buffers of results without another sign
+    bool lost = std::ferror(out) != 0;
+    if (std::fclose(out) != 0 || lost) {
+        std::fprintf(stderr, "fz: could not write %s\n", argv[1]);
+        return 3;
+    }
+    if (sumcheck) std::fprintf(stderr, "fz: summary check %zu trials, %zu disagree, %zu left with esp off, %zu with the return address changed\n",
+                              checked, bad, misaligned, pc_changed);
     std::fprintf(stderr, "fz: return %zu trap %zu budget %zu timeout %zu memlimit %zu fault %zu thrown %zu\n", stats[0], stats[1],
                  stats[2], stats[3], stats[4], stats[5], stats[6]);
     return 0;

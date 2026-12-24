@@ -48,6 +48,9 @@ struct Config {
     bool x87_static_stack = true;  // st(i) as locals where the stack depth is static (codegen_x87.cpp)
     double x87_static_ratio = 2;   // ...in functions with at least this many x87 instructions per call (0: all)
     bool disp_fold = false;        // [reg + small displacement] addressed in 64 bits (no wrap at 4 GB), see codegen_emit.cpp
+    bool host_stack = false;       // esp kept as a host address (x86_sp) in a function's locals, see codegen_emit.cpp
+    bool elide_return_pc = false;  // no store of the return address for a callee proven not to use it (summary.cpp)
+    bool inline_ftol = false;      // direct calls to the CRT's _ftol2 converted in place, see Analysis::InlinesFtol
     bool icall_cache = false;      // indirect calls and jumps through a cache word of their own (x86_icall_site)
     bool icall_profile = false;    // diagnostic per-site/target counts; requires icall_cache
     std::map<uint32_t, uint32_t> icall_targets;  // guarded direct-call target, keyed by guest CALL instruction
@@ -120,6 +123,9 @@ public:
 
     // body of a function: instruction addresses reachable without entering other entries
     std::vector<uint32_t> Body(uint32_t entry) const;
+    // [xbe] inline_ftol: a direct call to t is written as the conversion it does (X86_FTOL2 in x86_ops.h). True for the
+    // function whose bytes are the CRT's _ftol2, unless a hook, an inline or a trace is in it.
+    bool InlinesFtol(uint32_t t) const;
 
 private:
     bool DecodeFlow(uint32_t va, Insn& out, JumpTable* jt);

@@ -8,7 +8,7 @@ from pathlib import Path
 import tomllib
 
 
-def configure(source, output, native, rep=False, *, opt_in_leaves=False):
+def configure(source, output, native, rep=False, *, opt_in_leaves=False, host_stack=False):
     """Emit an include so paths inside the original TOML keep their meaning."""
     root = output.parent.parent
     if output.resolve() == source.resolve():
@@ -36,6 +36,12 @@ def configure(source, output, native, rep=False, *, opt_in_leaves=False):
     options["flag_liveness"] = cfg.get("flag_liveness", True)
     if rep:
         options["rep_inline"] = cfg.get("rep_inline", True)
+    options["inline_ftol"] = cfg.get("inline_ftol", True)
+    if host_stack and cfg.get("disp_fold", True):
+        options["disp_fold"] = True
+        options["host_stack"] = cfg.get("host_stack", True)
+        if "call_summaries" in options:
+            options["elide_return_pc"] = cfg.get("elide_return_pc", True)
     lines = [f"# inputs {digest.hexdigest()}",
              f"includes = [{json.dumps(os.path.relpath(source, output.parent))}]", "[xbe]"]
     lines.extend(f"{key} = {json.dumps(value)}" for key, value in options.items())
@@ -50,8 +56,10 @@ if __name__ == "__main__":
     parser.add_argument("--rep-inline", action="store_true", help="requires the matching SDK runtime")
     parser.add_argument("--opt-in-leaves", action="store_true",
                         help="only inline when the input explicitly enables inline_leaf")
+    parser.add_argument("--host-stack", action="store_true",
+                        help="disp_fold, host_stack and elide_return_pc unless the input turns them off (HOST_STACK.md)")
     args = parser.parse_args()
     text = configure(args.source, args.output, args.native, args.rep_inline,
-                     opt_in_leaves=args.opt_in_leaves)
+                     opt_in_leaves=args.opt_in_leaves, host_stack=args.host_stack)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(text, encoding="utf-8")

@@ -211,6 +211,7 @@ bool CodeGen::X87Plan(const std::vector<uint32_t>& body, std::string& why) {
     x87_used_ = 0;
     struct Node {
         Effect e;
+        bool ftol = false;  // a call of _ftol2 written in place: pops st0, uses the free slot above it
         bool sync = false;  // a call: locals to ctx before, base reloaded after
         std::vector<uint32_t> succ;
     };
@@ -240,6 +241,13 @@ bool CodeGen::X87Plan(const std::vector<uint32_t>& body, std::string& why) {
             case Flow::Normal: edge(next); break;
             case Flow::Call:
             case Flow::CallIndirect:
+                if (info->flow == Flow::Call && an_.InlinesFtol(info->target)) {
+                    n.ftol = n.e.fpu = any = true;
+                    n.e.writes = false;
+                    n.e.delta = -1;
+                    edge(next);
+                    break;
+                }
                 n.sync = !(info->flow == Flow::Call && info->target == next);  // call $+5 only pushes eip
                 // a summarised callee that never touches the x87 state keeps the locals as they are
                 if (info->flow == Flow::Call && an_.functions.count(info->target) && !CallTouchesX87(info->target)) n.sync = false;
@@ -323,6 +331,7 @@ bool CodeGen::X87Plan(const std::vector<uint32_t>& body, std::string& why) {
         if (n.sync) p.out = depth({sync_var[va], 0});
         else p.out = p.in + n.e.delta;
         if (n.e.fpu) x87_used_ |= uint8_t(Touched(n.e, p.in, p.out));
+        if (n.ftol) x87_used_ |= uint8_t(1u << Slot(-1, p.in));
     }
     if (x87_.size() != body.size()) {
         why = "unreached instruction";

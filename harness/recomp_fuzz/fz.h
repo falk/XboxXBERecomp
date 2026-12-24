@@ -14,6 +14,7 @@ uint32_t fz_hook(int id, X86Context& ctx, uint8_t* base);
 struct FzSum {
     uint32_t va, reads, writes, must, flags, esp_known;
     int32_t esp, ret;  // ret: what its rets add to esp, -1 not one value
+    uint32_t reads_pc;  // 0: it does not use its return address (elide_return_pc)
 };
 extern const FzSum fz_sums[];  // by address, zero terminated
 extern const unsigned fz_nsums;

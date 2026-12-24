@@ -61,17 +61,61 @@ static size_t StatementEnd(const std::string& s, size_t p) {
 
 static const char* const kGprs[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
 
-// disp_fold: in each instruction statement "{ uint32_t ea = (uint32_t)(ctx.REG + 0xDu); ...", with D within 64 KB
-// either way, the accesses X86_MEMn(ea) and X86_PTR(T, ea) go through ep = base + REG + D computed in 64 bits
-// (X86_EP), where the compiler can share base + REG among the accesses of one register and fold D into the
-// load or store. That address differs from base + (uint32_t)(REG + D) only when REG + D wraps at 4 GB, which no
-// valid pointer does (none is within 64 KB of 0 or 4 GB: the image starts at 0x10000). Other uses of ea stay.
-static std::string FoldDisp(const std::string& body) {
-    static const char* const kMem[] = {"X86_MEM8(ea)", "X86_MEM16(ea)", "X86_MEM32(ea)", "X86_MEM64(ea)", "X86_MEMF32(ea)",
-                                       "X86_MEMF64(ea)"};
-    static const char* const kEMem[] = {"X86_EMEM8(ep)", "X86_EMEM16(ep)", "X86_EMEM32(ep)", "X86_EMEM64(ep)",
-                                        "X86_EMEMF32(ep)", "X86_EMEMF64(ep)"};
-    const std::string head = "\t{ uint32_t ea = (uint32_t)(ctx.";
+static bool SmallDisp(uint32_t d) { return d < 0x10000u || d >= 0xFFFF0000u; }
+
+// An address "(uint32_t)(TERM + ... + 0xDu)" at p, as CodeGen::AddrExpr writes it, where every term is a general
+// register, one of them possibly scaled: the terms without the displacement, the displacement (0 when there is none) and
+// the index past the closing parenthesis. False for anything else (fs, absolute).
+static bool ParseAddr(const std::string& s, size_t p, std::string& regs, uint32_t& disp, size_t& end) {
+    static const char kOpen[] = "(uint32_t)(";
+    if (s.compare(p, sizeof kOpen - 1, kOpen) != 0) return false;
+    p += sizeof kOpen - 1;
+    const size_t first = p;
+    disp = 0;
+    for (int terms = 0;; terms++) {
+        if (s.compare(p, 4, "ctx.") == 0) {
+            bool reg = false;
+            for (const char* g : kGprs) reg |= s.compare(p + 4, 3, g) == 0;
+            if (!reg) return false;
+            p += 7;
+            if (s.compare(p, 3, " * ") == 0) {
+                p += 3;
+                while (p < s.size() && std::isdigit((unsigned char)s[p])) p++;
+                if (p >= s.size() || s[p++] != 'u') return false;
+            }
+            regs = s.substr(first, p - first);
+        } else if (terms && s.compare(p, 2, "0x") == 0) {
+            char* e = nullptr;
+            disp = uint32_t(std::strtoul(s.c_str() + p, &e, 16));
+            p = size_t(e - s.c_str());
+            if (p >= s.size() || s[p++] != 'u' || p >= s.size() || s[p] != ')') return false;
+        } else
+            return false;
+        if (p < s.size() && s[p] == ')') {
+            end = p + 1;
+            return true;
+        }
+        if (s.compare(p, 3, " + ") != 0) return false;
+        p += 3;
+    }
+}
+
+// disp_fold: in each instruction statement "{ uint32_t ea = (uint32_t)(REGS + 0xDu); ...", with D within 64 KB either
+// way, the accesses X86_MEMn(ea), X86_LD128(ea), X86_ST128(ea, v) and X86_PTR(T, ea) go through ep = base + REGS + D
+// computed in 64 bits (X86_EP), where the compiler can share base + REGS among the accesses of one register and fold D
+// into the load or store. The registers themselves, an index with its scale included, are summed in 32 bits as before.
+// That address differs from base + (uint32_t)(REGS + D) only when REGS + D wraps at 4 GB, which no valid pointer does
+// (none is within 64 KB of 0 or 4 GB: the image starts at 0x10000). Other uses of ea stay. With host_stack the plain
+// [esp] is folded too, for its host address is at hand.
+static std::string FoldDisp(const std::string& body, bool host_stack) {
+    static const std::pair<const char*, const char*> kMem[] = {
+        {"X86_MEM8(", "X86_EMEM8("},     {"X86_MEM16(", "X86_EMEM16("},   {"X86_MEM32(", "X86_EMEM32("},
+        {"X86_MEM64(", "X86_EMEM64("},   {"X86_MEMF32(", "X86_EMEMF32("}, {"X86_MEMF64(", "X86_EMEMF64("},
+        {"X86_LD128(", "X86_ELD128("},   {"X86_ST128(", "X86_EST128("}};
+    const std::string head = "\t{ uint32_t ea = ";
+    auto parse = [&](const std::string& s, size_t p, std::string& regs, uint32_t& d, size_t& end) {
+        return ParseAddr(s, p, regs, d, end) && SmallDisp(d) && (d || (host_stack && regs == "ctx.esp"));
+    };
     std::string out;
     out.reserve(body.size() + body.size() / 8);
     size_t pos = 0;
@@ -80,26 +124,21 @@ static std::string FoldDisp(const std::string& body) {
         if (eol == std::string::npos) eol = body.size();
         std::string line = body.substr(pos, eol - pos);
         pos = eol + 1;
-        // "\t{ uint32_t ea = (uint32_t)(ctx.REG + 0xDu); "
-        unsigned d = 0;
-        int n = 0;
-        char reg[4] = {};
-        bool fold = line.compare(0, head.size(), head) == 0 &&
-                    std::sscanf(line.c_str() + head.size(), "%3[a-z] + 0x%Xu); %n", reg, &d, &n) == 2 && n > 0;
-        if (fold) {
-            fold = false;
-            for (const char* g : kGprs) fold |= std::strcmp(reg, g) == 0;
-            fold &= d < 0x10000u || d >= 0xFFFF0000u;
-        }
-        if (fold) {
-            size_t rest = head.size() + n;
+        std::string regs;
+        uint32_t d = 0;
+        size_t rest = 0;
+        if (line.compare(0, head.size(), head) == 0 && parse(line, head.size(), regs, d, rest) && line.compare(rest, 2, "; ") == 0) {
+            rest += 2;
             std::string tail = line.substr(rest);
             bool any = false;
-            for (int k = 0; k < 6; k++)
-                for (size_t p = tail.find(kMem[k]); p != std::string::npos; p = tail.find(kMem[k], p)) {
-                    tail.replace(p, std::strlen(kMem[k]), kEMem[k]);
+            for (auto& [from, to] : kMem) {
+                const size_t n = std::strlen(from);
+                for (size_t p = tail.find(from); p != std::string::npos; p = tail.find(from, p + 1)) {
+                    if (tail.compare(p + n, 2, "ea") != 0 || (tail[p + n + 2] != ')' && tail[p + n + 2] != ',')) continue;
+                    tail.replace(p, n + 2, std::string(to) + "ep");
                     any = true;
                 }
+            }
             for (size_t p = tail.find("X86_PTR("); p != std::string::npos; p = tail.find("X86_PTR(", p + 1)) {
                 size_t c = tail.find(", ea)", p);
                 size_t close = tail.find(')', p);
@@ -108,23 +147,15 @@ static std::string FoldDisp(const std::string& body) {
                 tail.replace(p, c + 5 - p, "((" + type + "*)ep)");
                 any = true;
             }
-            if (any) {
-                line = line.substr(0, rest) + F("uint8_t* ep = X86_EP(ctx.%s, 0x%Xu); ", reg, d) + tail;
-            }
+            if (any) line = line.substr(0, rest) + F("uint8_t* ep = X86_EP(%s, 0x%Xu); ", regs.c_str(), d) + tail;
         }
-        // the same for an address used in place: X86_MEMn((uint32_t)(ctx.REG + 0xDu)) (indirect calls, push [mem])
-        for (int k = 0; k < 6; k++) {
-            std::string m = std::string(kMem[k]).substr(0, std::strlen(kMem[k]) - 3) + "(uint32_t)(ctx.";
-            for (size_t p = line.find(m); p != std::string::npos; p = line.find(m, p + 1)) {
-                unsigned dd = 0;
-                int nn = 0;
-                char r[4] = {};
-                if (std::sscanf(line.c_str() + p + m.size(), "%3[a-z] + 0x%Xu))%n", r, &dd, &nn) != 2 || nn <= 0) continue;
-                bool ok = false;
-                for (const char* g : kGprs) ok |= std::strcmp(r, g) == 0;
-                if (!ok || !(dd < 0x10000u || dd >= 0xFFFF0000u)) continue;
-                std::string e = std::string(kEMem[k]).substr(0, std::strlen(kEMem[k]) - 3) + F("X86_EP(ctx.%s, 0x%Xu))", r, dd);
-                line.replace(p, m.size() + nn, e);
+        // the same for an address used in place: X86_MEMn((uint32_t)(REGS + 0xDu)) (indirect calls, push [mem])
+        for (auto& [from, to] : kMem) {
+            const size_t n = std::strlen(from);
+            for (size_t p = line.find(from); p != std::string::npos; p = line.find(from, p + 1)) {
+                size_t end = 0;
+                if (!parse(line, p + n, regs, d, end)) continue;
+                line.replace(p, end - p, to + F("X86_EP(%s, 0x%Xu)", regs.c_str(), d));
             }
         }
         out += line;
@@ -166,11 +197,109 @@ static uint32_t LeafCleanup(const Analysis& an, const std::vector<uint32_t>& bod
     return cleanup;
 }
 
+// host_stack: esp lives in a promoted function as the host address x86_sp = base + esp instead of the 32-bit x86_esp.
+// Pushes, pops and [esp + D] then address memory straight through it, and since a pointer does not wrap the compiler
+// folds the moves of a run of pushes into the offsets of its stores (and pairs those); with x86_esp each of them needs
+// a 32-bit subtraction and an extended index of its own. Everything else sees esp as (uint32_t)(x86_sp - base). The
+// address differs from the 32-bit one only for a stack that wraps at 4 GB, as with disp_fold.
+static std::string HostStack(const std::string& s) {
+    static const std::string kEsp = "x86_esp";
+    static const std::string kValue = "(uint32_t)(x86_sp - base)";
+    auto number = [](const std::string& e, int32_t& v) {  // an unsigned literal
+        if (e.empty() || !std::isdigit((unsigned char)e[0])) return false;
+        char* end = nullptr;
+        v = int32_t(uint32_t(std::strtoul(e.c_str(), &end, 0)));
+        return *end == 0 || (*end == 'u' && end[1] == 0);
+    };
+    auto small = [](int32_t v) { return v > -0x10000 && v < 0x10000; };
+    std::string o;
+    o.reserve(s.size() + s.size() / 8);
+    for (size_t i = 0; i < s.size();) {
+        if (s.compare(i, 4, "X86_") == 0 && (i == 0 || !IdentChar(s[i - 1]))) {
+            static const std::pair<const char*, const char*> kMacros[] = {{"X86_PUSHL(", "X86_PUSHP("}, {"X86_SKIP_PCL(", "X86_SKIP_PCP("}};
+            bool done = false;
+            for (auto& [from, to] : kMacros)
+                if (s.compare(i, std::strlen(from), from) == 0) {
+                    o += to;
+                    i += std::strlen(from);
+                    done = true;
+                }
+            if (done) continue;
+            // X86_EP(x86_esp, 0xDu), X86_MEMn(x86_esp) and X86_MEMn((uint32_t)(x86_esp))
+            static const std::string kEp = "X86_EP(x86_esp, 0x";
+            if (s.compare(i, kEp.size(), kEp) == 0) {
+                char* end = nullptr;
+                int32_t d = int32_t(uint32_t(std::strtoul(s.c_str() + i + kEp.size(), &end, 16)));
+                o += d ? F("(x86_sp + %d)", d) : "x86_sp";
+                i = size_t(end - s.c_str()) + 2;  // "u)"
+                continue;
+            }
+            size_t p = s.find('(', i);
+            if (s.compare(i, 7, "X86_MEM") == 0 && p != std::string::npos) {
+                size_t n = s.compare(p + 1, 8, "x86_esp)") == 0 ? 8 : s.compare(p + 1, 20, "(uint32_t)(x86_esp))") == 0 ? 20 : 0;
+                if (n) {
+                    o += "X86_E" + s.substr(i + 4, p - i - 4) + "(x86_sp)";
+                    i = p + 1 + n;
+                    continue;
+                }
+            }
+        }
+        if (s.compare(i, kEsp.size(), kEsp) != 0 || (i > 0 && IdentChar(s[i - 1])) ||
+            (i + kEsp.size() < s.size() && IdentChar(s[i + kEsp.size()]))) {
+            o += s[i++];
+            continue;
+        }
+        size_t p = i + kEsp.size();
+        const bool set = s.compare(p, 3, " = ") == 0;
+        const bool add = s.compare(p, 4, " += ") == 0, dec = s.compare(p, 4, " -= ") == 0;
+        size_t e = set || add || dec ? StatementEnd(s, p) : std::string::npos;
+        if (e == std::string::npos) {
+            o += kValue;
+            i = p;
+            continue;
+        }
+        const std::string expr = s.substr(p + (set ? 3 : 4), e - 1 - (p + (set ? 3 : 4)));
+        int32_t v = 0;
+        bool delta = false;
+        if (!set) {
+            delta = number(expr, v) && small(v);
+            if (dec) v = -v;
+        } else {
+            unsigned d = 0;
+            int n = 0;
+            // lea esp, [esp + D]
+            if (expr == "(uint32_t)((uint32_t)(x86_esp))") delta = true;
+            else if (std::sscanf(expr.c_str(), "(uint32_t)((uint32_t)(x86_esp + 0x%Xu))%n", &d, &n) == 1 && size_t(n) == expr.size())
+                delta = small(v = int32_t(d));
+            else if (expr == "(uint32_t)(r)") {
+                // add and sub esp, imm: the statement computed r from a = esp and b = the immediate just before
+                size_t line = s.rfind('\n', i) + 1;
+                std::string before = s.substr(line, i - line);
+                char op = 0;
+                n = 0;
+                if (std::sscanf(before.c_str(),
+                                "\t{ uint32_t a = (uint32_t)(x86_esp); uint32_t b = (uint32_t)(0x%Xu); uint32_t r = (uint32_t)(a %c b); %n",
+                                &d, &op, &n) == 2 && size_t(n) == before.size() && (op == '+' || op == '-'))
+                    delta = small(v = op == '+' ? int32_t(d) : -int32_t(d));
+            }
+        }
+        if (delta) {
+            if (v) o += F("x86_sp += %d;", v);
+            else o += ";";
+        } else if (set)
+            o += "x86_sp = base + (uint32_t)(" + HostStack(expr) + ");";
+        else
+            o += "x86_sp = base + (uint32_t)(" + kValue + (add ? " + (" : " - (") + HostStack(expr) + "));";
+        i = e;
+    }
+    return o;
+}
+
 // With call summaries (sum given), a direct call writes back only the registers its callee may read (or may leave as
 // they were on some path) and reloads those and the ones it may change; a tail call leaves out the registers its
 // target always sets without reading.
 static std::string PromoteRegs(const std::string& body, const std::set<std::string>& hooks, std::string& prologue,
-                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls, bool keep_gprs,
+                               const std::function<const Summary*(uint32_t)>& sum, size_t* calls, bool keep_gprs, bool keep_esp,
                                LivePlan* plan = nullptr, uint32_t entry = 0) {
     bool xmm[8] = {}, mm[8] = {}, gpr[8] = {};
     bool any = false;
@@ -182,7 +311,7 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
         for (size_t p = body.find(std::string("ctx.") + kGprs[r]); p != std::string::npos && !gpr[r];
              p = body.find(std::string("ctx.") + kGprs[r], p + 1))
             if (!IdentChar(body[p + 7])) gpr[r] = any = true;
-    if (body.find("X86_PUSH32(") != std::string::npos) gpr[4] = any = true;  // the push macro moves esp
+    if (body.find("X86_PUSH32(") != std::string::npos || body.find("X86_SKIP_PC(") != std::string::npos) gpr[4] = any = true;  // the push macro moves esp
     // the MXCSR.FZ mask of SSE arithmetic: read at entry, after anything that may run ldmxcsr, and at ldmxcsr itself
     bool fz = body.find("x86_fz)") != std::string::npos;
     std::string body_fz = body;
@@ -224,8 +353,9 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
     // reload is cheaper than holding the value across the call (callee-saved registers run out, and the compiler
     // spills it to the host stack instead). call_keep_gprs instead retains proven-preserved GPR locals; its caller
     // list allows that tradeoff to be chosen per function. One the callee neither reads nor changes stays in its
-    // local. esp always goes and comes back (it is the callee's stack).
-    auto call_sync = [&](const Summary& cs, bool tail, std::string& sv, std::string& ld) {
+    // local. esp always goes (it is the callee's stack) and comes back, except with keep_esp (host_stack), where a
+    // callee whose change of esp is proved only moves the local: its host address stays shared across the call.
+    auto call_sync = [&](const Summary& cs, bool tail, bool move_esp, std::string& sv, std::string& ld) {
         uint32_t sm = tail ? Summary::kAll & ~(cs.must & ~cs.reads) : cs.reads | (cs.writes & ~cs.must);
         // SIMD locals can require full-width host stack spills across a call.
         // GPRs may instead stay in native callee-saved registers when the
@@ -236,7 +366,8 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
         for (auto& p : pieces) {
             bool esp = p.bit == 1u << 4;
             if (esp || (sm & p.bit)) sv += p.save;
-            if (!tail && (esp || (lm & p.bit))) ld += p.load;
+            if (!tail && esp && move_esp && cs.esp_known) ld += F("x86_esp += %uu; ", uint32_t(cs.esp));
+            else if (!tail && (esp || (lm & p.bit))) ld += p.load;
         }
     };
     const LiveSignature* abi = nullptr;
@@ -269,9 +400,22 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
                 }
             if (done) continue;
         }
+        if (body_fz.compare(i, 8, "X86_ANY(") == 0) {  // a register's local if it has one, without asking for one
+            const std::string reg = body_fz.substr(i + 8, 3);
+            int r = 0;
+            while (r < 8 && reg != kGprs[r]) r++;
+            s += (r < 8 && gpr[r] ? "x86_" : "ctx.") + reg;
+            i += 12;
+            continue;
+        }
         if (body_fz.compare(i, 11, "X86_PUSH32(") == 0 && (i == 0 || !IdentChar(body_fz[i - 1]))) {
             s += "X86_PUSHL(";
             i += 11;
+            continue;
+        }
+        if (body_fz.compare(i, 12, "X86_SKIP_PC(") == 0 && (i == 0 || !IdentChar(body_fz[i - 1]))) {
+            s += "X86_SKIP_PCL(";
+            i += 12;
             continue;
         }
         s += body_fz[i++];
@@ -322,16 +466,13 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
                     if (sum && s.compare(i, 4, "sub_") == 0) cs = sum(uint32_t(std::stoul(s.substr(i + 4, 8), nullptr, 16)));
                     std::string sv, ld;
                     bool tail = s.compare(e, 8, " return;") == 0;
-                    if (cs) {
-                        call_sync(*cs, tail, sv, ld);
-                        if (calls) ++*calls;
-                    }
                     const LiveSignature* target = nullptr;
                     uint32_t target_va = 0;
                     if (plan && !tail && s.compare(i, 4, "sub_") == 0 && gpr[4]) {
                         // Only direct CALLs with a pushed guest return address.
                         size_t line = s.rfind('\n', i) + 1;
-                        if (std::string_view(s).substr(line, i - line).find("X86_PUSHL(0x") != std::string_view::npos) {
+                        std::string_view before = std::string_view(s).substr(line, i - line);
+                        if (before.find("X86_PUSHL(0x") != std::string_view::npos || before.find("X86_SKIP_PCL(0x") != std::string_view::npos) {
                             uint32_t va = uint32_t(std::stoul(s.substr(i + 4, 8), nullptr, 16));
                             if (plan->collecting) plan->called.insert(va);
                             else if (plan->entries.count(va)) {
@@ -339,6 +480,10 @@ static std::string PromoteRegs(const std::string& body, const std::set<std::stri
                                 target_va = va;
                             }
                         }
+                    }
+                    if (cs) {
+                        call_sync(*cs, tail, keep_esp && !target, sv, ld);
+                        if (calls) ++*calls;
                     }
                     if (target) {
                         bool local = !plan->emitting_local && plan->edges && plan->edges->count(entry) &&
@@ -480,12 +625,12 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     std::set<std::string> hook_names;
     for (auto& [hva, h] : an_.cfg.hooks) hook_names.insert(h.call);
     std::string prologue;
-    if (an_.cfg.disp_fold) body_ = FoldDisp(body_);
+    if (an_.cfg.disp_fold) body_ = FoldDisp(body_, an_.cfg.host_stack);
     std::function<const Summary*(uint32_t)> sum;
     if (sums_on_ && an_.cfg.call_summaries) sum = [this](uint32_t t) { return CallSummary(t); };
     size_t calls = 0;
     const bool keep_gprs = an_.cfg.call_keep_gprs || an_.cfg.call_keep_gpr_functions.count(entry);
-    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs, live_, entry);
+    body_ = PromoteRegs(body_, hook_names, prologue, sum, &calls, keep_gprs, an_.cfg.host_stack, live_, entry);
     if (live_ && live_->collecting && !seh && !an_.continuations.count(entry) && an_.cfg.live_gprs.count(entry) &&
         !an_.cfg.trace.count(entry) && !an_.cfg.summary_exceptions.count(entry) && body_.find("hook") == std::string::npos) {
         // Every exit must be a normal guest RET. Exclude tail transfers,
@@ -524,6 +669,10 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         }
     }
     sync_calls_ += calls;
+    if (size_t p = prologue.find("uint32_t x86_esp = "); an_.cfg.host_stack && p != std::string::npos) {
+        prologue.replace(p, 19, "uint8_t* x86_sp = base + ");
+        body_ = HostStack(body_);
+    }
     out += prologue;
     if (x87_static_) out += X87Prologue();
     // code below the entry (a shared tail reached by a jump) is emitted first, so enter by label
@@ -907,6 +1056,8 @@ bool CodeGen::Run() {
         stats += sums_.Stats();
         if (an_.cfg.call_summaries)
             stats += F("summarised call sites %zu, x87 syncs left out %zu\n", sync_calls_, sync_x87_skipped_);
+        if (an_.cfg.inline_ftol) stats += F("inlined _ftol2 calls %zu\n", inline_ftols_);
+        if (an_.cfg.elide_return_pc) stats += F("return address stores left out %zu\n", return_pcs_elided_);
     }
     for (auto& [k, v] : unimpl_) stats += F("unimplemented %s %zu\n", k.c_str(), v);
     WriteIfChanged(out_ / "x86_recomp_stats.txt", stats);
@@ -915,8 +1066,8 @@ bool CodeGen::Run() {
         std::string t;
         for (auto& [va, s] : sums_.All())
             if (!s.fixed)
-                t += F("%08X %07X %07X %07X %X %s %s\n", va, s.reads, s.writes, s.must, s.flags,
-                       s.esp_known ? std::to_string(s.esp).c_str() : "-", s.ret >= 0 ? std::to_string(s.ret).c_str() : "-");
+                t += F("%08X %07X %07X %07X %X %s %s %d\n", va, s.reads, s.writes, s.must, s.flags,
+                       s.esp_known ? std::to_string(s.esp).c_str() : "-", s.ret >= 0 ? std::to_string(s.ret).c_str() : "-", s.reads_pc ? 1 : 0);
         WriteIfChanged(out_ / "x86_recomp_summaries.txt", t);
     }
     std::fprintf(stderr, "%s", stats.c_str());

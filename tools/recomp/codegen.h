@@ -100,9 +100,10 @@ private:
     Summaries sums_;
     bool sums_on_ = false;
     const Summary* CallSummary(uint32_t t) const;  // the summary a direct call to t may use, nullptr: sync everything
+    const char* PushReturn(uint32_t t);           // the macro that pushes the return address of a direct call to t
     std::string InlineLeaf(uint32_t target);      // exact tiny leaf body, or empty when not eligible
     size_t inline_leaf_calls_ = 0;
     bool CallTouchesX87(uint32_t t) const;         // a call to t needs the static x87 stack in ctx
     std::string SaveFlags(uint32_t t) const;       // X86_SAVE_FLAGS() before a tail call to t (0: not a function)
-    size_t sync_calls_ = 0, sync_full_ = 0, sync_x87_skipped_ = 0;
+    size_t sync_calls_ = 0, sync_full_ = 0, sync_x87_skipped_ = 0, return_pcs_elided_ = 0, inline_ftols_ = 0;
 };

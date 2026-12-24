@@ -29,6 +29,8 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 #define X86_EMEM64(p) (*(x86_u64u*)(p))
 #define X86_EMEMF32(p) (*(x86_f32u*)(p))
 #define X86_EMEMF64(p) (*(x86_f64u*)(p))
+#define X86_ELD128(p) x86_ld128(p)
+#define X86_EST128(p, v) x86_st128((p), (v))
 
 // The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
 // exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
@@ -84,6 +86,24 @@ extern "C" __attribute__((used)) inline int _fltused = 0;
         x86_esp -= 4;              \
         X86_MEM32(x86_esp) = _v;   \
     } while (0)
+// [xbe] host_stack: the same with esp as the host address x86_sp
+#define X86_PUSHP(v)           \
+    do {                       \
+        uint32_t _v = (v);     \
+        x86_sp -= 4;           \
+        X86_EMEM32(x86_sp) = _v; \
+    } while (0)
+// [xbe] elide_return_pc: the push of a return address no callee uses, in the three forms above. Only esp moves, unless
+// the build asks for a guest stack that names its callers (a backtrace, a comparison with another build).
+#ifdef X86_KEEP_RETURN_PC
+#define X86_SKIP_PC(pc) X86_PUSH32(pc)
+#define X86_SKIP_PCL(pc) X86_PUSHL(pc)
+#define X86_SKIP_PCP(pc) X86_PUSHP(pc)
+#else
+#define X86_SKIP_PC(pc) (ctx.esp -= 4)
+#define X86_SKIP_PCL(pc) (x86_esp -= 4)
+#define X86_SKIP_PCP(pc) (x86_sp -= 4)
+#endif
 
 template <class... Offsets>
 inline void x86_prefetch(const uint8_t* base, uint32_t object, Offsets... offsets) {
@@ -270,6 +290,60 @@ inline int64_t x87_to_i64_cw(uint16_t cw, double v) {
 inline int32_t x87_to_i32(X86Context& ctx, double v) { return x87_to_i32_cw(ctx.fcw, v); }
 inline int16_t x87_to_i16(X86Context& ctx, double v) { return x87_to_i16_cw(ctx.fcw, v); }
 inline int64_t x87_to_i64(X86Context& ctx, double v) { return x87_to_i64_cw(ctx.fcw, v); }
+
+// [xbe] inline_ftol: a call of the CRT's _ftol2 written in place. st0 goes to edx:eax as a 64-bit integer, truncated
+// whatever the rounding control (the original rounds and then corrects the result), and is popped. The original also
+// leaves a remainder in ecx, its frame below esp and values in the two slots it popped, which no code reads: a build
+// with X86_KEEP_FTOL_FRAME leaves them too, for a comparison with a build that calls the function.
+inline uint64_t x87_ftol2(double v) {
+    return std::fabs(v) < 9223372036854775808.0 ? uint64_t(int64_t(v)) : uint64_t(1) << 63;
+}
+// the original, step by step; free is the slot above st0, esp that of the caller
+inline uint64_t x87_ftol2_frame(uint8_t* base, uint32_t esp, uint32_t ebp, uint32_t pc, uint32_t& ecx, uint16_t cw, double& st0,
+                                double& free) {
+    const uint32_t s = ((esp - 8) & ~15u) - 32;
+    X86_MEM32(esp - 4) = pc;
+    X86_MEM32(esp - 8) = ebp;
+    const double v = st0;
+    const float f = float(v);
+    X86_MEMF32(s + 24) = f;
+    const uint64_t n = uint64_t(x87_to_i64_cw(cw, v));
+    X86_MEM64(s + 16) = n;
+    free = double(int64_t(n));
+    if (!(n << 1)) return n;
+    st0 = x87_precw(cw, v - free);
+    const float rest = float(st0);
+    X86_MEMF32(s) = rest;
+    uint32_t bits, sign;
+    std::memcpy(&bits, &rest, 4);
+    std::memcpy(&sign, &f, 4);
+    const bool negative = sign >> 31;
+    const uint64_t sum = uint64_t(negative ? bits ^ 0x80000000u : bits) + 0x7FFFFFFFu;
+    ecx = uint32_t(sum);
+    return negative ? n + (sum >> 32) : n - (sum >> 32);
+}
+#ifdef X86_KEEP_FTOL_FRAME
+#define X86_FTOL2_VALUE(ecx, esp, ebp, pc, cw, st0, free) x87_ftol2_frame(base, esp, ebp, pc, ecx, cw, st0, free)
+#define X86_FTOL2_SLOT(i, v) ctx.st[(x87_T + (i)) & 7] = (v);
+#else
+#define X86_FTOL2_VALUE(ecx, esp, ebp, pc, cw, st0, free) x87_ftol2(st0)
+#define X86_FTOL2_SLOT(i, v)
+#endif
+#define X86_FTOL2(eax, ecx, edx, esp, ebp, pc)                                                                     \
+    do {                                                                                                           \
+        uint64_t _v = X86_FTOL2_VALUE(ecx, esp, ebp, pc, ctx.fcw, ctx.st[ctx.top & 7], ctx.st[(ctx.top - 1) & 7]); \
+        eax = uint32_t(_v);                                                                                        \
+        edx = uint32_t(_v >> 32);                                                                                  \
+        x87_pop(ctx);                                                                                              \
+    } while (0)
+// the same in a function whose x87 stack is in locals: st0 is x87_f<i>, the free slot above it x87_f<k>
+#define X86_FTOL2_STATIC(eax, ecx, edx, esp, ebp, pc, i, k)                           \
+    do {                                                                              \
+        uint64_t _v = X86_FTOL2_VALUE(ecx, esp, ebp, pc, x87_cw, x87_f##i, x87_f##k); \
+        X86_FTOL2_SLOT(i, x87_f##i) X86_FTOL2_SLOT(k, x87_f##k)                       \
+        eax = uint32_t(_v);                                                           \
+        edx = uint32_t(_v >> 32);                                                     \
+    } while (0)
 
 inline double x87_load80(const uint8_t* p) {
     uint64_t mant;

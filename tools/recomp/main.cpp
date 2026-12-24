@@ -59,6 +59,14 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //   [xbe] disp_fold = true  a memory operand of one register and a displacement within 64 KB is addressed as
 //     base + register + displacement in 64 bits, not wrapped at 4 GB (X86_EP), so accesses through one register share
 //     its address and take the displacement as the load's offset; no valid guest pointer is within 64 KB of 0 or 4 GB
+//   [xbe] host_stack = true  esp is kept as a host address in the functions' locals, so pushes and pops use plain
+//     offsets that the compiler can combine and pair, and a call to a function with a proven stack change does not
+//     reload it (requires disp_fold, whose condition it extends to the stack)
+//   [xbe] elide_return_pc = true  a direct call does not store its return address when the summaries prove that the
+//     callee cannot use it (requires call_summaries); esp moves as before. The guest stack then no longer names its
+//     callers: -DX86_KEEP_RETURN_PC stores them again without another run of the recompiler, for guest backtraces
+//   [xbe] inline_ftol = true  a direct call to the CRT's _ftol2 (found by its bytes) becomes the conversion itself,
+//     even when a host function replaces it for the other callers
 //   [xbe] icall_cache = true  each indirect call or jump keeps its last target and host function in a word of its own
 //     (x86_icall_site), the dispatch table read only on a miss
 //   [xbe] icall_profile = true  diagnostic per-callsite/target counts (requires icall_cache), logged periodically
@@ -137,6 +145,16 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if (auto v = t["xbe"]["x87_static_ratio"].value<double>()) cfg.x87_static_ratio = *v;
     if (auto v = t["xbe"]["named"].value<bool>()) cfg.named = *v;
     if (auto v = t["xbe"]["disp_fold"].value<bool>()) cfg.disp_fold = *v;
+    for (auto [name, option] : {std::pair{"host_stack", &cfg.host_stack}, {"elide_return_pc", &cfg.elide_return_pc},
+                                {"inline_ftol", &cfg.inline_ftol}})
+        if (auto node = t["xbe"][name]) {
+            auto v = node.value<bool>();
+            if (!v) {
+                std::fprintf(stderr, "%s: [xbe] %s: expected a bool\n", path.string().c_str(), name);
+                return false;
+            }
+            *option = *v;
+        }
     if (auto v = t["xbe"]["icall_cache"].value<bool>()) cfg.icall_cache = *v;
     if (auto profile = t["xbe"]["icall_profile"]) {
         auto v = profile.value<bool>();
@@ -473,6 +491,14 @@ int main(int argc, char** argv) {
     }
     if ((cfg.call_keep_gprs || !cfg.call_keep_gpr_functions.empty()) && !cfg.call_summaries) {
         std::fprintf(stderr, "%s: [xbe] call_keep_gprs requires call_summaries\n", cfg_path.string().c_str());
+        return 1;
+    }
+    if (cfg.host_stack && !cfg.disp_fold) {
+        std::fprintf(stderr, "%s: [xbe] host_stack requires disp_fold\n", cfg_path.string().c_str());
+        return 1;
+    }
+    if (cfg.elide_return_pc && !cfg.call_summaries) {
+        std::fprintf(stderr, "%s: [xbe] elide_return_pc requires call_summaries\n", cfg_path.string().c_str());
         return 1;
     }
     if (x87_dynamic) cfg.x87_static_stack = false;
