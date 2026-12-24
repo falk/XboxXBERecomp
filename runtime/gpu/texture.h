@@ -51,6 +51,7 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
 // the title locked a resource, the next bind re-uploads it
 void MarkDirty(uint32_t resource);
 // bumped by every MarkDirty: an epoch read since is still current
+#define XBE_HAS_DIRTY_MARKS 1
 uint64_t DirtyMarks();
 uint64_t DirtyEpoch(uint32_t data_va);
 // the console's Morton order: the masks that spread x, y and z of a w x h x d picture over a texel index, and one
