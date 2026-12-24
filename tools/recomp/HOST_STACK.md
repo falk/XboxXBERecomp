@@ -100,6 +100,9 @@ Crimson Skies (5 runs each). Single runs of Crimson Skies overlap.
 `XBE_MEM_BLOCKS=1` in the runtime adds to it. In Crimson Skies (with the runtime's mapping code copied into the
 port) it took the new code from 5.41 to 5.25 ms, 4 runs each.
 
+Burnout 3's race is not the same in every run, so its times are per draw, 3 runs of each build: control 10.40 us, new
+code 10.38 us, with 2 MB blocks 10.23 us. The new code alone makes no measurable difference there.
+
 Elapsed time falls less than the instruction count. In a profile of BLACK about 55% of the samples in translated
 code are on loads. Burnout 3 and Chaos Theory have not been timed.
 

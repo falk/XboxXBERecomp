@@ -310,6 +310,17 @@ void Decommit(uint32_t va, uint32_t size) {
 
 bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }
 
+bool IsCommitted(uint32_t va, uint64_t size) {
+    if (!size) return true;
+    const uint64_t last = va + (size - 1);
+    if (last > 0xFFFFFFFFull) return false;
+    // inside one of the physical windows, which lie further apart than their size
+    if (size <= kPhysicalSize && InPhysical(va) && InPhysical(uint32_t(last))) return true;
+    for (uint64_t p = va & ~(kPage - 1); p <= last; p += kPage)
+        if (!IsCommitted(uint32_t(p))) return false;
+    return true;
+}
+
 #ifdef __SWITCH__
 alignas(0x1000) static uint8_t g_bounce[256 * 1024];
 static std::mutex g_bounce_lock;

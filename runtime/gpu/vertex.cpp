@@ -305,19 +305,19 @@ bool RawReadable(const State& s, const Inputs& inputs) {
 // the host would fault there, so such a draw is skipped
 bool RangeMapped(const State& s, const Inputs& inputs, const DrawRange& d) {
     using namespace kernel;
-    constexpr uint64_t kPage = 0x1000;
     constexpr int kMaxReports = 8;
     static std::atomic<int> reports{0};
+    uint32_t checked = 0;  // streams, each read over one range whatever registers it feeds
     for (int k = 0; k < inputs.nregs; k++) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
+        if (checked >> in.stream & 1) continue;
+        checked |= 1u << in.stream;
         const auto& st = s.streams[size_t(in.stream)];
         uint32_t stride = StrideOf(s, inputs.layout, in);
         uint32_t data = mem::VirtualFromPhysical(R32(st.vb + kResData));
         uint64_t lo = uint64_t(data) + uint64_t(d.first_vertex) * stride;
-        uint64_t hi = lo + uint64_t(d.span) * stride;
-        bool mapped = hi <= 0x100000000ull;
-        for (uint64_t p = lo & ~(kPage - 1); mapped && p < hi; p += kPage) mapped = mem::IsCommitted(uint32_t(p));
-        if (mapped) continue;
+        uint64_t size = std::max<uint64_t>(uint64_t(d.span) * stride, 1);  // stride 0 reads one vertex over and over
+        if (lo <= 0xFFFFFFFFull && mem::IsCommitted(uint32_t(lo), size)) continue;
         if (reports.fetch_add(1) < kMaxReports) {
             LOGE("vertex: draw skipped, stream %d data %08X stride %u vertices %u to %u (prim %u, %u indices) past "
                  "mapped memory", in.stream, data, stride, d.first_vertex, d.first_vertex + d.span - 1, d.prim, d.count);
